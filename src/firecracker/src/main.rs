@@ -52,7 +52,7 @@ const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
 const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
     concat!(env!("CARGO_PKG_VERSION"), "+fuzzing")
 } else {
-    // Names the patch series this build carries (deploy/firecracker/build.sh):
+    // Names the Cav series this build carries (CAV.md):
     // a snapshot restores only under the build that wrote it.
     concat!(env!("CARGO_PKG_VERSION"), "-", env!("FC_EXTRA_VERSION"))
 };

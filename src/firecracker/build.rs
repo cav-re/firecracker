@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::Path;
+use std::process::Command;
 
 const ADVANCED_BINARY_FILTER_FILE_NAME: &str = "seccomp_filter.bpf";
 
 const JSON_DIR: &str = "../../resources/seccomp";
 const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
+
+/// The number of commits the Cav series adds on top of the upstream release
+/// (CAV.md).
+const CAV_COMMITS: u32 = 4;
 
 // This script is run on every modification in the target-specific JSON file in `resources/seccomp`.
 // It compiles the JSON seccomp policies into a serializable BPF format, using seccompiler-bin.
@@ -53,4 +58,47 @@ fn main() {
     let out_path = format!("{}/{}", out_dir, ADVANCED_BINARY_FILTER_FILE_NAME);
     seccompiler::compile_bpf(&seccomp_json_path, &target_arch, &out_path, false, false)
         .expect("Cannot compile seccomp filters");
+
+    // The version names the series this build carries, FC_EXTRA_VERSION if it
+    // is set and otherwise the Cav series and the commit it was built from.
+    println!("cargo:rerun-if-env-changed=FC_EXTRA_VERSION");
+    let extra_version = std::env::var("FC_EXTRA_VERSION")
+        .unwrap_or_else(|_| format!("burrow.{CAV_COMMITS}+{}", cav_commit()));
+    println!("cargo:rustc-env=FC_EXTRA_VERSION={extra_version}");
+}
+
+/// The first 8 hex digits of the commit this source was taken from: written
+/// into `cav-commit` by `git archive` (export-subst), and otherwise asked of
+/// the git checkout the build runs in.
+fn cav_commit() -> String {
+    println!("cargo:rerun-if-changed=cav-commit");
+    let archived = std::fs::read_to_string("cav-commit").expect("cav-commit is missing");
+    let commit = match archived.trim() {
+        placeholder if placeholder.starts_with("$Format") => {
+            let git = |args: &[&str]| {
+                Command::new("git")
+                    .args(args)
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+                    .expect(
+                        "the source is neither a git archive nor a git checkout: set \
+                         FC_EXTRA_VERSION",
+                    )
+            };
+            println!(
+                "cargo:rerun-if-changed={}",
+                git(&[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "logs/HEAD"
+                ])
+            );
+            git(&["rev-parse", "HEAD"])
+        }
+        commit => commit.to_owned(),
+    };
+    commit[..8].to_owned()
 }
