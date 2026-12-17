@@ -63,6 +63,8 @@ pub struct KvmVm {
     ///
     /// `None` if `KVM_CAP_XSAVE2` not supported.
     xsave2_size: Option<usize>,
+    /// Whether KVM can get and set a vCPU's nested state (`KVM_CAP_NESTED_STATE`).
+    has_nested_state: bool,
     /// Port IO bus
     pub pio_bus: Arc<Bus>,
 }
@@ -96,6 +98,8 @@ impl KvmVm {
             ret => Some(usize::try_from(ret).unwrap()),
         };
 
+        let has_nested_state = common.fd.check_extension_int(Cap::NestedState) > 0;
+
         common
             .fd
             .set_tss_address(u64_to_usize(crate::arch::x86_64::layout::KVM_TSS_ADDRESS))
@@ -107,6 +111,7 @@ impl KvmVm {
             common,
             msrs_to_save,
             xsave2_size,
+            has_nested_state,
             pio_bus,
         })
     }
@@ -229,6 +234,11 @@ impl KvmVm {
     /// Gets the size (in bytes) of the `kvm_xsave` struct.
     pub fn xsave2_size(&self) -> Option<usize> {
         self.xsave2_size
+    }
+
+    /// Whether KVM can get and set a vCPU's nested state.
+    pub fn has_nested_state(&self) -> bool {
+        self.has_nested_state
     }
 }
 

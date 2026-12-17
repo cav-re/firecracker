@@ -224,6 +224,8 @@ static SERIALIZABLE_MSR_RANGES: &[MsrRange] = &[
     MSR_RANGE!(MSR_TSC_AUX),
     MSR_RANGE!(MSR_MISC_FEATURES_ENABLES),
     MSR_RANGE!(MSR_K7_HWCR),
+    // KVM refuses VMRUN while MSR_VM_HSAVE_PA is zero, so a guest's own hypervisor needs it back.
+    MSR_RANGE!(MSR_VM_HSAVE_PA),
     MSR_RANGE!(MSR_IA32_TSX_CTRL),
     // IA32_XSS controls which supervisor XSTATE components are enabled. Without it, the guest
     // kernel's XRSTORS of process FPU state containing CET/PT supervisor components triggers #GP.
@@ -471,6 +473,7 @@ mod tests {
                 assert_eq!(msr_should_serialize(msr), should);
             }
         }
+        assert!(msr_should_serialize(MSR_VM_HSAVE_PA));
     }
 
     #[test]
