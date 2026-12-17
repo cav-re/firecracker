@@ -24,6 +24,7 @@ use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonSt
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
+use crate::devices::virtio::display::{DisplayDeviceState, Gpu, Input, restore_display};
 use crate::devices::virtio::mem::VirtioMem;
 use crate::devices::virtio::mem::persist::{VirtioMemConstructorArgs, VirtioMemState};
 use crate::devices::virtio::net::Net;
@@ -144,6 +145,11 @@ pub struct DeviceStates {
     pub pmem_devices: Vec<VirtioDeviceState<PmemState>>,
     /// Memory device state.
     pub memory_device: Option<VirtioDeviceState<VirtioMemState>>,
+    /// Display device states: a GPU, a keyboard and a tablet. Written
+    /// beside the [`crate::persist::MicrovmState`] rather than in it, so a
+    /// snapshot of a VM without a display is laid out as stock Firecracker's.
+    #[serde(skip)]
+    pub display_devices: Vec<VirtioDeviceState<DisplayDeviceState>>,
 }
 
 pub struct MMIODevManagerConstructorArgs<'a> {
@@ -341,6 +347,24 @@ impl<'a> Persist<'a> for MMIODeviceManager {
                     states.memory_device = Some(VirtioDeviceState {
                         device_id,
                         device_state,
+                        transport_state,
+                        device_info,
+                    });
+                }
+                VirtioDeviceType::Gpu => {
+                    let gpu = locked_device.as_any().downcast_ref::<Gpu>().unwrap();
+                    states.display_devices.push(VirtioDeviceState {
+                        device_id,
+                        device_state: gpu.save(),
+                        transport_state,
+                        device_info,
+                    });
+                }
+                VirtioDeviceType::Input => {
+                    let input = locked_device.as_any().downcast_ref::<Input>().unwrap();
+                    states.display_devices.push(VirtioDeviceState {
+                        device_id,
+                        device_state: input.save(),
                         transport_state,
                         device_info,
                     });
@@ -606,6 +630,27 @@ impl<'a> Persist<'a> for MMIODeviceManager {
                 &memory_state.device_info,
                 constructor_args.event_manager,
             )?;
+        }
+
+        if !state.display_devices.is_empty() {
+            let entries: Vec<_> = state
+                .display_devices
+                .iter()
+                .map(|d| (d.device_id.as_str(), &d.device_state))
+                .collect();
+            let (config, devices) = restore_display(mem, &entries)?;
+            constructor_args.vm_resources.display = Some(config);
+            for (device, entry) in devices.into_iter().zip(&state.display_devices) {
+                restore_helper(
+                    device,
+                    entry.device_state.is_activated(),
+                    false,
+                    &entry.device_id,
+                    &entry.transport_state,
+                    &entry.device_info,
+                    constructor_args.event_manager,
+                )?;
+            }
         }
 
         Ok(dev_manager)

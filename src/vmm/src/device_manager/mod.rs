@@ -674,6 +674,8 @@ pub enum DevicePersistError {
     VirtioMem(#[from] VirtioMemPersistError),
     /// Could not activate device: {0}
     DeviceActivation(#[from] ActivateError),
+    /// Display: {0}
+    Display(#[from] crate::devices::virtio::display::DisplayError),
 }
 
 /// Errors for (de)serialization of the device manager.

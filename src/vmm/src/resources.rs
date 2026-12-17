@@ -21,6 +21,7 @@ use crate::vmm_config::balloon::*;
 use crate::vmm_config::boot_source::{
     BootConfig, BootSource, BootSourceConfig, BootSourceConfigError,
 };
+use crate::vmm_config::display::{DisplayConfig, DisplayConfigError};
 use crate::vmm_config::drive::*;
 use crate::vmm_config::entropy::*;
 use crate::vmm_config::instance_info::InstanceInfo;
@@ -68,6 +69,8 @@ pub enum ResourcesError {
     PmemConfig(#[from] PmemConfigError),
     /// Memory hotplug config error: {0}
     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+    /// Display config error: {0}
+    DisplayConfig(#[from] DisplayConfigError),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -100,6 +103,8 @@ pub struct VmmConfig {
     #[serde(skip)]
     pub serial_config: Option<SerialConfig>,
     pub memory_hotplug: Option<MemoryHotplugConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<DisplayConfig>,
 }
 
 /// A data structure that encapsulates the device configurations
@@ -124,6 +129,8 @@ pub struct VmResources {
     pub pmem: PmemBuilder,
     /// The memory hotplug configuration.
     pub memory_hotplug: Option<MemoryHotplugConfig>,
+    /// The display configuration.
+    pub display: Option<DisplayConfig>,
     /// The optional Mmds data store.
     // This is initialised on demand (if ever used), so that we don't allocate it unless it's
     // actually used.
@@ -237,6 +244,10 @@ impl VmResources {
 
         if let Some(memory_hotplug_config) = vmm_config.memory_hotplug {
             resources.set_memory_hotplug_config(memory_hotplug_config)?;
+        }
+
+        if let Some(display_config) = vmm_config.display {
+            resources.set_display_config(display_config)?;
         }
 
         Ok(resources)
@@ -404,6 +415,13 @@ impl VmResources {
         Ok(())
     }
 
+    /// Sets the display configuration.
+    pub fn set_display_config(&mut self, config: DisplayConfig) -> Result<(), DisplayConfigError> {
+        config.validate()?;
+        self.display = Some(config);
+        Ok(())
+    }
+
     /// Setter for mmds config.
     pub fn set_mmds_config(
         &mut self,
@@ -553,6 +571,7 @@ impl From<&VmResources> for VmmConfig {
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
             serial_config: None,
             memory_hotplug: resources.memory_hotplug.clone(),
+            display: resources.display.clone(),
         }
     }
 }
@@ -669,6 +688,7 @@ mod tests {
             serial_out_path: None,
             serial_rate_limiter_cfg: None,
             memory_hotplug: Default::default(),
+            display: None,
         }
     }
 

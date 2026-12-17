@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use std::ops::DerefMut;
 use std::sync::{Arc, Mutex};
 
-use event_manager::{MutEventSubscriber, SubscriberOps};
+use event_manager::SubscriberOps;
 use serde::{Deserialize, Serialize};
 
 use super::persist::MmdsState;
@@ -18,6 +18,7 @@ use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonSt
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::display::{DisplayDeviceState, Gpu, Input, restore_display};
 use crate::devices::virtio::mem::VirtioMem;
 use crate::devices::virtio::mem::persist::{VirtioMemConstructorArgs, VirtioMemState};
 use crate::devices::virtio::net::Net;
@@ -174,10 +175,10 @@ impl PciDevices {
         self.attach_common(vm, device_type, id, sbdf, virtio_device, event_manager)
     }
 
-    fn restore_pci_device<T: 'static + VirtioDevice + MutEventSubscriber + Debug>(
+    fn restore_pci_device(
         &mut self,
         vm: &Arc<KvmVm>,
-        device: Arc<Mutex<T>>,
+        device: Arc<Mutex<dyn VirtioDevice>>,
         device_id: &str,
         transport_state: &VirtioPciDeviceState,
         event_manager: &mut EventManager,
@@ -187,7 +188,7 @@ impl PciDevices {
         let virtio_device = Arc::new(Mutex::new(VirtioPciDevice::new_from_state(
             device_id.to_string(),
             vm,
-            device.clone(),
+            device,
             transport_state.clone(),
         )?));
 
@@ -254,6 +255,11 @@ pub struct PciDevicesState {
     pub pmem_devices: Vec<VirtioDeviceState<PmemState>>,
     /// Memory device state.
     pub memory_device: Option<VirtioDeviceState<VirtioMemState>>,
+    /// Display device states: a GPU, a keyboard and a tablet. Written
+    /// beside the [`crate::persist::MicrovmState`] rather than in it, so a
+    /// snapshot of a VM without a display is laid out as stock Firecracker's.
+    #[serde(skip)]
+    pub display_devices: Vec<VirtioDeviceState<DisplayDeviceState>>,
 }
 
 pub struct PciDevicesConstructorArgs<'a> {
@@ -416,6 +422,24 @@ impl<'a> Persist<'a> for PciDevices {
                         device_id: mem_dev.id().to_string(),
                         sbdf,
                         device_state,
+                        transport_state,
+                    })
+                }
+                VirtioDeviceType::Gpu => {
+                    let gpu = locked_virtio_dev.as_any().downcast_ref::<Gpu>().unwrap();
+                    state.display_devices.push(VirtioDeviceState {
+                        device_id: gpu.id().to_string(),
+                        sbdf,
+                        device_state: gpu.save(),
+                        transport_state,
+                    })
+                }
+                VirtioDeviceType::Input => {
+                    let input = locked_virtio_dev.as_any().downcast_ref::<Input>().unwrap();
+                    state.display_devices.push(VirtioDeviceState {
+                        device_id: input.id().to_string(),
+                        sbdf,
+                        device_state: input.save(),
                         transport_state,
                     })
                 }
@@ -614,6 +638,25 @@ impl<'a> Persist<'a> for PciDevices {
                 &memory_device.transport_state,
                 constructor_args.event_manager,
             )?
+        }
+
+        if !state.display_devices.is_empty() {
+            let entries: Vec<_> = state
+                .display_devices
+                .iter()
+                .map(|d| (d.device_id.as_str(), &d.device_state))
+                .collect();
+            let (config, devices) = restore_display(mem, &entries)?;
+            constructor_args.vm_resources.display = Some(config);
+            for (device, entry) in devices.into_iter().zip(&state.display_devices) {
+                pci_devices.restore_pci_device(
+                    constructor_args.vm,
+                    device,
+                    &entry.device_id,
+                    &entry.transport_state,
+                    constructor_args.event_manager,
+                )?
+            }
         }
 
         Ok(pci_devices)

@@ -4,6 +4,43 @@
         "filter_action": "allow",
         "filter": [
             {
+                "syscall": "poll",
+                "comment": "Used by the display socket thread"
+            },
+            {
+                "syscall": "setsockopt",
+                "comment": "Used by the display socket thread to bound its writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "SOL_SOCKET"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 21,
+                        "comment": "SO_SNDTIMEO"
+                    }
+                ]
+            },
+            {
+                "syscall": "fcntl",
+                "comment": "Used by the display socket thread to share the frame memfd",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1030,
+                        "comment": "F_DUPFD_CLOEXEC"
+                    }
+                ]
+            },
+            {
                 "syscall": "stat",
                 "comment": "Used when creating snapshots in vmm:persist::snapshot_memory_to_file through std::fs::File::metadata"
             },

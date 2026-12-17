@@ -137,6 +137,7 @@ use crate::devices::virtio::balloon::{
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::display::Gpu;
 use crate::devices::virtio::mem::device::VirtioMem;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
 use crate::devices::virtio::net::Net;
@@ -351,6 +352,7 @@ impl Vmm {
         let mut vsock = None;
         let mut entropy = None;
         let mut memory_hotplug = None;
+        let mut display = None;
         let mut mmds_ipv4_address = None;
         let mut mmds_ref = None;
 
@@ -398,6 +400,12 @@ impl Vmm {
                         memory_hotplug = Some(MemoryHotplugConfig::from(m));
                     }
                 }
+                VirtioDeviceType::Gpu => {
+                    if let Some(g) = device.as_any().downcast_ref::<Gpu>() {
+                        display = Some(g.config().clone());
+                    }
+                }
+                VirtioDeviceType::Input => {}
             });
 
         let mmds_config = mmds_ref.map(|mmds| {
@@ -429,6 +437,7 @@ impl Vmm {
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
             serial_config: None,
             memory_hotplug,
+            display,
         }
     }
 

@@ -280,6 +280,8 @@ impl BusDevice for MmioTransport {
                         }
                     }
                     0x70 => self.device_status,
+                    // No shared memory regions: a length of all ones says so.
+                    0xb0..=0xbc => 0xffff_ffff,
                     0xfc => self.config_generation,
                     _ => {
                         warn!("unknown virtio mmio register read: {:#x}", offset);
@@ -344,6 +346,7 @@ impl BusDevice for MmioTransport {
                     0x94 => self.update_queue_field(|q| hi(&mut q.avail_ring_address, v)),
                     0xa0 => self.update_queue_field(|q| lo(&mut q.used_ring_address, v)),
                     0xa4 => self.update_queue_field(|q| hi(&mut q.used_ring_address, v)),
+                    0xac => {}
                     _ => {
                         warn!("unknown virtio mmio register write: {:#x}", offset);
                     }

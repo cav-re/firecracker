@@ -26,6 +26,7 @@ use crate::cpu_config::x86_64::cpuid::CpuidTrait;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::device_manager::{DevicePersistError, DevicesState};
+use crate::devices::virtio::display::DisplayDeviceState;
 use crate::logger::{info, warn};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
@@ -96,6 +97,21 @@ pub struct MicrovmState {
     pub vcpu_states: Vec<VcpuState>,
     /// Device states.
     pub device_states: DevicesState,
+}
+
+/// The display devices' states, kept out of [`MicrovmState`].
+#[derive(Debug, Serialize, Deserialize)]
+struct DisplayStates {
+    mmio: Vec<crate::device_manager::persist::VirtioDeviceState<DisplayDeviceState>>,
+    pci: Vec<crate::device_manager::pci_mngr::VirtioDeviceState<DisplayDeviceState>>,
+}
+
+/// What a snapshot of a VM with a display holds: its state, then its display
+/// devices'. One without a display holds a [`MicrovmState`] alone.
+#[derive(Debug, Serialize, Deserialize)]
+struct DisplayedMicrovmState<S> {
+    state: S,
+    display: DisplayStates,
 }
 
 /// This describes the mapping between Firecracker base virtual address and
@@ -202,8 +218,27 @@ fn snapshot_state_to_file(
         .open(snapshot_path)
         .map_err(|err| SnapshotBackingFile("open", err))?;
 
-    let snapshot = Snapshot::new(microvm_state);
-    snapshot.save(&mut snapshot_file)?;
+    let display = DisplayStates {
+        mmio: microvm_state
+            .device_states
+            .mmio_state
+            .display_devices
+            .clone(),
+        pci: microvm_state
+            .device_states
+            .pci_state
+            .display_devices
+            .clone(),
+    };
+    if display.mmio.is_empty() && display.pci.is_empty() {
+        Snapshot::new(microvm_state).save(&mut snapshot_file)?;
+    } else {
+        Snapshot::new(DisplayedMicrovmState {
+            state: microvm_state,
+            display,
+        })
+        .save(&mut snapshot_file)?;
+    }
     snapshot_file
         .flush()
         .map_err(|err| SnapshotBackingFile("flush", err))?;
@@ -491,10 +526,21 @@ pub enum SnapshotStateFromFileError {
 fn snapshot_state_from_file(
     snapshot_path: &Path,
 ) -> Result<MicrovmState, SnapshotStateFromFileError> {
-    let mut snapshot_reader = File::open(snapshot_path)?;
-    let snapshot = Snapshot::load(&mut snapshot_reader)?;
-
-    Ok(snapshot.data)
+    let buf = std::fs::read(snapshot_path)?;
+    // bitcode decodes a buffer whole, so a snapshot that carries display
+    // states never reads as one that does not, nor the other way round.
+    let err = match Snapshot::<MicrovmState>::load(&mut buf.as_slice()) {
+        Ok(snapshot) => return Ok(snapshot.data),
+        Err(err) => err,
+    };
+    let Ok(snapshot) = Snapshot::<DisplayedMicrovmState<MicrovmState>>::load(&mut buf.as_slice())
+    else {
+        return Err(err.into());
+    };
+    let DisplayedMicrovmState { mut state, display } = snapshot.data;
+    state.device_states.mmio_state.display_devices = display.mmio;
+    state.device_states.pci_state.display_devices = display.pci;
+    Ok(state)
 }
 
 /// Error type for [`guest_memory_from_file`].

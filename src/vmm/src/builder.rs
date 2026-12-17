@@ -32,6 +32,7 @@ use crate::device_manager::{
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
+use crate::devices::virtio::display::{DisplayDevices, GPU_DEV_ID, Gpu};
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::Pmem;
@@ -48,6 +49,7 @@ use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
 use crate::utils::{u32_mib_to_bytes, u64_to_usize};
+use crate::vmm_config::display::DisplayConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::MachineConfigError;
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
@@ -117,6 +119,8 @@ pub enum StartMicrovmError {
     SetVmResources(MachineConfigError),
     /// Cannot create the entropy device: {0}
     CreateEntropyDevice(crate::devices::virtio::rng::EntropyError),
+    /// Cannot create the display: {0}
+    Display(#[from] crate::devices::virtio::display::DisplayError),
     /// Failed to allocate guest resource: {0}
     AllocateResources(#[from] vm_allocator::Error),
     /// Error starting GDB debug session: {0}
@@ -288,6 +292,16 @@ pub fn build_microvm_for_boot(
         )?;
     }
 
+    if let Some(display) = &vm_resources.display {
+        attach_display_devices(
+            &mut device_manager,
+            &vm,
+            &mut boot_cmdline,
+            display,
+            event_manager,
+        )?;
+    }
+
     #[cfg(target_arch = "aarch64")]
     device_manager.attach_legacy_devices_aarch64(
         &kvm_vm,
@@ -361,6 +375,7 @@ pub fn build_microvm_for_boot(
     // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
     // altogether is the desired behaviour.
     // Keep this as the last step before resuming vcpus.
+    serve_display(&vmm.lock().unwrap().device_manager, seccomp_filters)?;
     crate::seccomp::apply_filter(
         seccomp_filters
             .get("vmm")
@@ -545,6 +560,8 @@ pub fn build_microvm_from_snapshot(
     let vmm = Arc::new(Mutex::new(vmm));
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
     event_manager.add_subscriber(vmm.clone());
+    serve_display(&vmm.lock().unwrap().device_manager, seccomp_filters)
+        .map_err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus)?;
 
     // Load seccomp filters for the VMM thread.
     // Keep this as the last step of the building process.
@@ -624,6 +641,56 @@ fn attach_entropy_device(
         event_manager,
         false,
     )
+}
+
+fn attach_display_devices(
+    device_manager: &mut DeviceManager,
+    vm: &Vm,
+    cmdline: &mut LoaderKernelCmdline,
+    config: &DisplayConfig,
+    event_manager: &mut EventManager,
+) -> Result<(), StartMicrovmError> {
+    let DisplayDevices {
+        gpu,
+        keyboard,
+        tablet,
+    } = DisplayDevices::new(config)?;
+    device_manager.attach_virtio_device(
+        vm,
+        GPU_DEV_ID.to_string(),
+        Arc::new(Mutex::new(gpu)),
+        cmdline,
+        event_manager,
+        false,
+    )?;
+    for input in [keyboard, tablet] {
+        let id = input.id().to_string();
+        device_manager.attach_virtio_device(
+            vm,
+            id,
+            Arc::new(Mutex::new(input)),
+            cmdline,
+            event_manager,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// Starts serving the display socket, if the VM has a display, on a thread
+/// confined like the VMM thread.
+fn serve_display(
+    device_manager: &DeviceManager,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<(), StartMicrovmError> {
+    let filter = seccomp_filters
+        .get("vmm")
+        .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".to_string()))?
+        .clone();
+    match device_manager.with_virtio_device(GPU_DEV_ID, |gpu: &mut Gpu| gpu.serve(filter)) {
+        Ok(served) => served.map_err(|e| StartMicrovmError::Display(e.into())),
+        Err(_) => Ok(()),
+    }
 }
 
 fn allocate_virtio_mem_address(
