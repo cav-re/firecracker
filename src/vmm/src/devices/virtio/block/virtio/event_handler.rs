@@ -10,17 +10,20 @@ use crate::logger::{error, warn};
 
 impl VirtioBlock {
     const PROCESS_ACTIVATE: u32 = 0;
-    const PROCESS_QUEUE: u32 = 1;
     const PROCESS_RATE_LIMITER: u32 = 2;
     const PROCESS_ASYNC_COMPLETION: u32 = 3;
+    /// Queue `i` notifies with `PROCESS_QUEUE + i`.
+    const PROCESS_QUEUE: u32 = 4;
 
     fn register_runtime_events(&self, ops: &mut EventOps) {
-        if let Err(err) = ops.add(Events::with_data(
-            &self.queue_evts[0],
-            Self::PROCESS_QUEUE,
-            EventSet::IN,
-        )) {
-            error!("Failed to register queue event: {}", err);
+        for (i, queue_evt) in (0u32..).zip(&self.queue_evts) {
+            if let Err(err) = ops.add(Events::with_data(
+                queue_evt,
+                Self::PROCESS_QUEUE + i,
+                EventSet::IN,
+            )) {
+                error!("Failed to register queue event: {}", err);
+            }
         }
         if let Err(err) = ops.add(Events::with_data(
             &self.rate_limiter,
@@ -85,9 +88,14 @@ impl MutEventSubscriber for VirtioBlock {
         if self.is_activated() {
             match source {
                 Self::PROCESS_ACTIVATE => self.process_activate_event(ops),
-                Self::PROCESS_QUEUE => self.process_queue_event(),
                 Self::PROCESS_RATE_LIMITER => self.process_rate_limiter_event(),
                 Self::PROCESS_ASYNC_COMPLETION => self.process_async_completion_event(),
+                queue
+                    if queue >= Self::PROCESS_QUEUE
+                        && ((queue - Self::PROCESS_QUEUE) as usize) < self.queue_evts.len() =>
+                {
+                    self.process_queue_event((queue - Self::PROCESS_QUEUE) as usize)
+                }
                 _ => warn!("Block: Spurious event received: {:?}", source),
             }
         } else {

@@ -77,6 +77,18 @@
                 "comment": "Used by the VirtIO net device to read from tap"
             },
             {
+                "syscall": "preadv",
+                "comment": "Used by the block device's Sync engine to read a request's segments"
+            },
+            {
+                "syscall": "pwritev",
+                "comment": "Used by the block device's Sync engine to write a request's segments"
+            },
+            {
+                "syscall": "fallocate",
+                "comment": "Used by the block device to punch a discarded range out of its image"
+            },
+            {
                 "syscall": "fsync"
             },
             {

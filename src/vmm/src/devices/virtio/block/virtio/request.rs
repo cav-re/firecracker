@@ -9,12 +9,14 @@ use std::convert::From;
 
 use vm_memory::GuestMemoryError;
 
-use super::{SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io};
+use super::io::Transfer;
+use super::{MAX_DISCARD_SECTORS, SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io};
 use crate::devices::virtio::block::virtio::device::DiskProperties;
 use crate::devices::virtio::block::virtio::metrics::BlockDeviceMetrics;
 pub use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
-    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_T_OUT,
 };
 use crate::devices::virtio::queue::DescriptorChain;
 use crate::logger::{IncMetric, error};
@@ -24,7 +26,13 @@ use crate::vstate::memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
 #[derive(Debug, derive_more::From)]
 pub enum IoErr {
     GetId(GuestMemoryError),
-    PartialTransfer { completed: u32, expected: u32 },
+    #[from(ignore)]
+    GuestMemory(GuestMemoryError),
+    InvalidDiscard,
+    PartialTransfer {
+        completed: u32,
+        expected: u32,
+    },
     FileEngine(block_io::BlockIoError),
 }
 
@@ -34,6 +42,7 @@ pub enum RequestType {
     Out,
     Flush,
     GetDeviceID,
+    Discard,
     Unsupported(u32),
 }
 
@@ -44,6 +53,7 @@ impl From<u32> for RequestType {
             VIRTIO_BLK_T_OUT => RequestType::Out,
             VIRTIO_BLK_T_FLUSH => RequestType::Flush,
             VIRTIO_BLK_T_GET_ID => RequestType::GetDeviceID,
+            VIRTIO_BLK_T_DISCARD => RequestType::Discard,
             t => RequestType::Unsupported(t),
         }
     }
@@ -59,6 +69,7 @@ pub enum ProcessingResult {
 #[derive(Debug)]
 pub struct FinishedRequest {
     pub num_bytes_to_mem: u32,
+    pub queue_idx: u16,
     pub desc_idx: u16,
 }
 
@@ -94,6 +105,7 @@ pub struct PendingRequest {
     r#type: RequestType,
     data_len: u32,
     status_addr: GuestAddress,
+    queue_idx: u16,
     desc_idx: u16,
 }
 
@@ -140,6 +152,7 @@ impl PendingRequest {
 
         FinishedRequest {
             num_bytes_to_mem,
+            queue_idx: self.queue_idx,
             desc_idx: self.desc_idx,
         }
     }
@@ -175,6 +188,12 @@ impl PendingRequest {
             }
             (Ok(transferred_data_len), RequestType::GetDeviceID) => {
                 Status::from_data(self.data_len, transferred_data_len, true)
+            }
+            (Ok(_), RequestType::Discard) => {
+                block_metrics.discard_count.inc();
+                Status::Ok {
+                    num_bytes_to_mem: 0,
+                }
             }
             (_, RequestType::Unsupported(op)) => Status::Unsupported { op },
             (Err(err), _) => Status::IoErr {
@@ -231,13 +250,29 @@ impl RequestHeader {
     }
 }
 
+/// One range of a discard request, as the driver writes it (virtio 1.2, 5.2.6).
+#[derive(Debug, Copy, Clone, Default)]
+#[repr(C)]
+pub struct DiscardSegment {
+    sector: u64,
+    num_sectors: u32,
+    flags: u32,
+}
+
+// SAFETY: Safe because DiscardSegment only contains plain data.
+unsafe impl ByteValued for DiscardSegment {}
+
+/// The size of a discard range in the driver's request.
+pub const DISCARD_SEGMENT_SIZE: u32 = std::mem::size_of::<DiscardSegment>() as u32;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub r#type: RequestType,
     pub data_len: u32,
     pub status_addr: GuestAddress,
     sector: u64,
-    data_addr: GuestAddress,
+    /// The guest buffers of the request's data, in order.
+    data: Vec<(GuestAddress, u32)>,
 }
 
 impl Request {
@@ -246,54 +281,61 @@ impl Request {
         mem: &GuestMemoryMmap,
         num_disk_sectors: u64,
     ) -> Result<Request, VirtioBlockError> {
+        // A driver that negotiated indirect descriptors may put the whole chain in a table.
+        let is_indirect = avail_desc.is_indirect();
+        let head = match is_indirect {
+            true => avail_desc
+                .indirect_chain(mem)
+                .ok_or(VirtioBlockError::DescriptorChainTooShort)?,
+            false => *avail_desc,
+        };
+
         // The head contains the request type which MUST be readable.
-        if avail_desc.is_write_only() {
+        if head.is_write_only() || (is_indirect && head.is_indirect()) {
             return Err(VirtioBlockError::UnexpectedWriteOnlyDescriptor);
         }
 
-        let request_header = RequestHeader::read_from(mem, avail_desc.addr)?;
+        let request_header = RequestHeader::read_from(mem, head.addr)?;
         let mut req = Request {
             r#type: RequestType::from(request_header.request_type),
             sector: request_header.sector,
-            data_addr: GuestAddress(0),
+            data: Vec::new(),
             data_len: 0,
             status_addr: GuestAddress(0),
         };
 
-        let data_desc;
-        let status_desc;
-        let desc = avail_desc
+        // Every descriptor after the header but the last carries data; the last is the status.
+        let mut status_desc = head
             .next_descriptor()
             .ok_or(VirtioBlockError::DescriptorChainTooShort)?;
-
-        if !desc.has_next() {
-            status_desc = desc;
-            // Only flush requests are allowed to skip the data descriptor.
-            if req.r#type != RequestType::Flush {
+        while let Some(next) = status_desc.next_descriptor() {
+            let data_desc = std::mem::replace(&mut status_desc, next);
+            if is_indirect && data_desc.is_indirect() {
                 return Err(VirtioBlockError::DescriptorChainTooShort);
             }
-        } else {
-            data_desc = desc;
-            status_desc = data_desc
-                .next_descriptor()
-                .ok_or(VirtioBlockError::DescriptorChainTooShort)?;
-
-            if data_desc.is_write_only() && req.r#type == RequestType::Out {
+            if !data_desc.is_write_only()
+                && matches!(req.r#type, RequestType::In | RequestType::GetDeviceID)
+            {
+                return Err(VirtioBlockError::UnexpectedReadOnlyDescriptor);
+            }
+            if data_desc.is_write_only()
+                && matches!(req.r#type, RequestType::Out | RequestType::Discard)
+            {
                 return Err(VirtioBlockError::UnexpectedWriteOnlyDescriptor);
             }
-            if !data_desc.is_write_only() && req.r#type == RequestType::In {
-                return Err(VirtioBlockError::UnexpectedReadOnlyDescriptor);
-            }
-            if !data_desc.is_write_only() && req.r#type == RequestType::GetDeviceID {
-                return Err(VirtioBlockError::UnexpectedReadOnlyDescriptor);
-            }
-
-            req.data_addr = data_desc.addr;
-            req.data_len = data_desc.len;
+            req.data_len = req
+                .data_len
+                .checked_add(data_desc.len)
+                .ok_or(VirtioBlockError::InvalidDataLength)?;
+            req.data.push((data_desc.addr, data_desc.len));
         }
 
         // check request validity
         match req.r#type {
+            // Only flush requests are allowed to skip the data descriptor.
+            _ if req.data.is_empty() && req.r#type != RequestType::Flush => {
+                return Err(VirtioBlockError::DescriptorChainTooShort);
+            }
             RequestType::In | RequestType::Out => {
                 // Check that the data length is a multiple of 512 as specified in the virtio
                 // standard.
@@ -308,7 +350,11 @@ impl Request {
                     return Err(VirtioBlockError::InvalidOffset);
                 }
             }
-            RequestType::GetDeviceID if req.data_len < VIRTIO_BLK_ID_BYTES => {
+            RequestType::GetDeviceID if req.data[0].1 < VIRTIO_BLK_ID_BYTES => {
+                return Err(VirtioBlockError::InvalidDataLength);
+            }
+            // The device offers one range per discard.
+            RequestType::Discard if req.data.len() != 1 || req.data_len != DISCARD_SEGMENT_SIZE => {
                 return Err(VirtioBlockError::InvalidDataLength);
             }
             _ => {}
@@ -352,11 +398,12 @@ impl Request {
         self.sector << SECTOR_SHIFT
     }
 
-    fn to_pending_request(&self, desc_idx: u16) -> PendingRequest {
+    fn to_pending_request(&self, queue_idx: u16, desc_idx: u16) -> PendingRequest {
         PendingRequest {
             r#type: self.r#type,
             data_len: self.data_len,
             status_addr: self.status_addr,
+            queue_idx,
             desc_idx,
         }
     }
@@ -364,26 +411,48 @@ impl Request {
     pub(crate) fn process(
         self,
         disk: &mut DiskProperties,
+        queue_idx: u16,
         desc_idx: u16,
         mem: &GuestMemoryMmap,
         block_metrics: &BlockDeviceMetrics,
     ) -> ProcessingResult {
-        let pending = self.to_pending_request(desc_idx);
+        let pending = self.to_pending_request(queue_idx, desc_idx);
+        let offset = self.offset();
         let res = match self.r#type {
-            RequestType::In => {
-                let _metric = block_metrics.read_agg.record_latency_metrics();
-                disk.file_engine
-                    .read(self.offset(), mem, self.data_addr, self.data_len, pending)
-            }
-            RequestType::Out => {
-                let _metric = block_metrics.write_agg.record_latency_metrics();
-                disk.file_engine
-                    .write(self.offset(), mem, self.data_addr, self.data_len, pending)
+            RequestType::In | RequestType::Out => {
+                let is_read = self.r#type == RequestType::In;
+                let transfer = match Transfer::new(mem, offset, self.data) {
+                    Ok(transfer) => transfer,
+                    Err(err) => {
+                        return ProcessingResult::Executed(pending.finish(
+                            mem,
+                            Err(IoErr::GuestMemory(err)),
+                            block_metrics,
+                        ));
+                    }
+                };
+                if is_read {
+                    let _metric = block_metrics.read_agg.record_latency_metrics();
+                    disk.file_engine.read(mem, transfer, pending)
+                } else {
+                    let _metric = block_metrics.write_agg.record_latency_metrics();
+                    disk.file_engine.write(transfer, pending)
+                }
             }
             RequestType::Flush => disk.file_engine.flush(pending),
+            RequestType::Discard => match discard_range(mem, self.data[0].0, disk) {
+                Ok((offset, len)) => disk.file_engine.discard(offset, len, pending),
+                Err(err) => {
+                    return ProcessingResult::Executed(pending.finish(
+                        mem,
+                        Err(err),
+                        block_metrics,
+                    ));
+                }
+            },
             RequestType::GetDeviceID => {
                 let res = mem
-                    .write_slice(&disk.image_id, self.data_addr)
+                    .write_slice(&disk.image_id, self.data[0].0)
                     .map(|_| VIRTIO_BLK_ID_BYTES)
                     .map_err(IoErr::GetId);
                 return ProcessingResult::Executed(pending.finish(mem, res, block_metrics));
@@ -413,6 +482,28 @@ impl Request {
     }
 }
 
+/// The byte range of a discard request's one range, refused unless the device offers discard
+/// and the range is on the disk. Its unmap flag does not matter: a discarded range always
+/// becomes a hole, which reads as zeroes.
+fn discard_range(
+    mem: &GuestMemoryMmap,
+    addr: GuestAddress,
+    disk: &DiskProperties,
+) -> Result<(u64, u64), IoErr> {
+    let segment: DiscardSegment = mem.read_obj(addr).map_err(IoErr::GuestMemory)?;
+    let top_sector = segment.sector.checked_add(u64::from(segment.num_sectors));
+    if !disk.is_discard_supported
+        || segment.num_sectors > MAX_DISCARD_SECTORS
+        || top_sector.is_none_or(|top| top > disk.nsectors)
+    {
+        return Err(IoErr::InvalidDiscard);
+    }
+    Ok((
+        segment.sector << SECTOR_SHIFT,
+        u64::from(segment.num_sectors) << SECTOR_SHIFT,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
@@ -430,6 +521,7 @@ mod tests {
                 r#type: RequestType::In,
                 data_len: 0,
                 status_addr: Default::default(),
+                queue_idx: 0,
                 desc_idx: 0,
             }
         }
@@ -501,7 +593,13 @@ mod tests {
             assert_eq!(request.sector, expected_header.sector);
 
             if check_data {
-                assert_eq!(request.data_addr.raw_value(), self.data_desc.addr.get());
+                assert_eq!(
+                    request.data,
+                    vec![(
+                        GuestAddress(self.data_desc.addr.get()),
+                        self.data_desc.len.get()
+                    )]
+                );
                 assert_eq!(request.data_len, self.data_desc.len.get());
             }
 
@@ -644,6 +742,62 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_indirect_segments() {
+        use crate::devices::virtio::queue::{Descriptor, VIRTQ_DESC_F_INDIRECT};
+
+        let mem = &default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), mem, 16);
+        mem.write_obj(RequestHeader::new(VIRTIO_BLK_T_IN, 8), GuestAddress(0x1000))
+            .unwrap();
+        let data = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE;
+        let table = GuestAddress(0x5000);
+        let descriptors = [
+            (0x1000, 16, VIRTQ_DESC_F_NEXT),
+            (0x2000, 0x1000, data),
+            (0x4000, 0x200, data),
+            (0x3000, 1, VIRTQ_DESC_F_WRITE),
+        ];
+        for (i, (addr, len, flags)) in descriptors.into_iter().enumerate() {
+            let next = u16::try_from(i + 1).unwrap();
+            let desc = Descriptor {
+                addr,
+                len,
+                flags,
+                next,
+            };
+            mem.write_obj(desc, table.unchecked_add(16 * i as u64))
+                .unwrap();
+        }
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+        vq.dtable[0].set(table.0, 64, VIRTQ_DESC_F_INDIRECT, 0);
+
+        let mut q = vq.create_queue();
+        let request = Request::parse(&q.pop().unwrap().unwrap(), mem, NUM_DISK_SECTORS).unwrap();
+        assert_eq!(request.r#type, RequestType::In);
+        assert_eq!(
+            request.data,
+            vec![
+                (GuestAddress(0x2000), 0x1000),
+                (GuestAddress(0x4000), 0x200)
+            ]
+        );
+        assert_eq!(request.data_len, 0x1200);
+        assert_eq!(request.status_addr, GuestAddress(0x3000));
+
+        // An indirect table may not point to another.
+        let nested = Descriptor {
+            addr: table.0,
+            len: 64,
+            flags: VIRTQ_DESC_F_INDIRECT,
+            next: 0,
+        };
+        mem.write_obj(nested, table).unwrap();
+        let mut q = vq.create_queue();
+        Request::parse(&q.pop().unwrap().unwrap(), mem, NUM_DISK_SECTORS).unwrap_err();
+    }
+
+    #[test]
     fn test_parse_get_id() {
         let mem = &default_mem();
         let queue = VirtQueue::new(GuestAddress(0), mem, 16);
@@ -712,10 +866,10 @@ mod tests {
                 (
                     1u32,
                     std::sync::Arc::new(Strategy::prop_map(any::<u32>(), |id| {
-                        // Random unsupported requests for our implementation start at
-                        // VIRTIO_BLK_T_GET_ID + 1 = 9.
-                        // This can be further refined to include unsupported requests ids < 9.
-                        RequestType::Unsupported(id.checked_add(9).unwrap_or(9))
+                        // Random unsupported requests for our implementation start after
+                        // VIRTIO_BLK_T_DISCARD = 11.
+                        // This can be further refined to include unsupported requests ids < 12.
+                        RequestType::Unsupported(id.checked_add(12).unwrap_or(12))
                     })),
                 ),
             ))
@@ -729,6 +883,7 @@ mod tests {
                 RequestType::Out => VIRTIO_BLK_T_OUT,
                 RequestType::Flush => VIRTIO_BLK_T_FLUSH,
                 RequestType::GetDeviceID => VIRTIO_BLK_T_GET_ID,
+                RequestType::Discard => VIRTIO_BLK_T_DISCARD,
                 RequestType::Unsupported(id) => id,
             }
         }
@@ -741,6 +896,7 @@ mod tests {
             RequestType::Out => VIRTQ_DESC_F_NEXT,
             RequestType::Flush => VIRTQ_DESC_F_NEXT,
             RequestType::GetDeviceID => VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+            RequestType::Discard => VIRTQ_DESC_F_NEXT,
             RequestType::Unsupported(_) => VIRTQ_DESC_F_NEXT,
         }
     }
@@ -831,7 +987,7 @@ mod tests {
             data_len: valid_data_len,
             status_addr,
             sector: sector & (NUM_DISK_SECTORS - sectors_len),
-            data_addr,
+            data: vec![(data_addr, valid_data_len)],
         };
         let mut request_header = RequestHeader::new(virtio_request_id, request.sector);
 
@@ -841,12 +997,12 @@ mod tests {
 
         // Flush requests have no data desc.
         if request.r#type == RequestType::Flush {
-            request.data_addr = GuestAddress(0);
+            request.data = Vec::new();
             request.data_len = 0;
             chain.header_desc.next.set(2);
         } else {
             chain.data_desc.set(
-                request.data_addr.0,
+                data_addr.0,
                 request.data_len,
                 request_type_flags(request.r#type),
                 2,

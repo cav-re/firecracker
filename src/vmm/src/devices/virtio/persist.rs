@@ -64,6 +64,9 @@ pub struct QueueConstructorArgs {
     pub mem: GuestMemoryMmap,
     /// Is device this queue belong to activated
     pub is_activated: bool,
+    /// Whether the device works with queues its driver left unused (not ready), which are then
+    /// restored unmapped.
+    pub is_unused_allowed: bool,
 }
 
 impl Persist<'_> for Queue {
@@ -107,7 +110,10 @@ impl Persist<'_> for Queue {
             num_added: state.num_added,
         };
         if constructor_args.is_activated {
-            queue.initialize(&constructor_args.mem)?;
+            match queue.ready || !constructor_args.is_unused_allowed {
+                true => queue.initialize(&constructor_args.mem)?,
+                false => queue.check_size()?,
+            }
         }
         Ok(queue)
     }
@@ -149,6 +155,41 @@ impl VirtioDeviceState {
         expected_num_queues: usize,
         expected_queue_max_size: u16,
     ) -> Result<Vec<Queue>, PersistError> {
+        self.build_queues(
+            mem,
+            expected_device_type,
+            expected_num_queues,
+            expected_queue_max_size,
+            false,
+        )
+    }
+
+    /// Like [`Self::build_queues_checked`], for a device whose driver may leave queues unused,
+    /// such as a block device with more queues than the guest has vCPUs.
+    pub fn build_queues_checked_allowing_unused(
+        &self,
+        mem: &GuestMemoryMmap,
+        expected_device_type: VirtioDeviceType,
+        expected_num_queues: usize,
+        expected_queue_max_size: u16,
+    ) -> Result<Vec<Queue>, PersistError> {
+        self.build_queues(
+            mem,
+            expected_device_type,
+            expected_num_queues,
+            expected_queue_max_size,
+            true,
+        )
+    }
+
+    fn build_queues(
+        &self,
+        mem: &GuestMemoryMmap,
+        expected_device_type: VirtioDeviceType,
+        expected_num_queues: usize,
+        expected_queue_max_size: u16,
+        is_unused_allowed: bool,
+    ) -> Result<Vec<Queue>, PersistError> {
         // Sanity check:
         // - right device type,
         // - acked features is a subset of available ones,
@@ -164,6 +205,7 @@ impl VirtioDeviceState {
         let queue_construction_args = QueueConstructorArgs {
             mem: mem.clone(),
             is_activated: self.activated,
+            is_unused_allowed,
         };
         let queues: Vec<Queue> = self
             .queues
@@ -375,6 +417,7 @@ mod tests {
         let ca = QueueConstructorArgs {
             mem,
             is_activated: true,
+            is_unused_allowed: false,
         };
         let restored_state = bitcode::deserialize(&serialized_data).unwrap();
         let restored_queue = Queue::restore(ca, &restored_state).unwrap();

@@ -95,24 +95,31 @@ impl Persist<'_> for VirtioBlock {
             state.file_engine_type.into(),
         )?;
 
-        let queue_evts = [EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd)?];
+        let num_queues = state.virtio_state.queues.len();
+        if !(1..=usize::from(BLOCK_MAX_QUEUES)).contains(&num_queues) {
+            return Err(VirtioBlockError::NumQueues(
+                u16::try_from(num_queues).unwrap_or(u16::MAX),
+            ));
+        }
+        let queue_evts = (0..num_queues)
+            .map(|_| EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let queues = state
             .virtio_state
-            .build_queues_checked(
+            .build_queues_checked_allowing_unused(
                 &constructor_args.mem,
                 VirtioDeviceType::Block,
-                BLOCK_NUM_QUEUES,
-                FIRECRACKER_MAX_QUEUE_SIZE,
+                num_queues,
+                BLOCK_QUEUE_SIZE,
             )
             .map_err(VirtioBlockError::Persist)?;
 
         let avail_features = state.virtio_state.avail_features;
         let acked_features = state.virtio_state.acked_features;
 
-        let config_space = ConfigSpace {
-            capacity: disk_properties.nsectors.to_le(),
-        };
+        let config_space =
+            ConfigSpace::new(disk_properties.nsectors, u16::try_from(num_queues).unwrap());
 
         Ok(VirtioBlock {
             avail_features,
@@ -133,6 +140,7 @@ impl Persist<'_> for VirtioBlock {
             disk: disk_properties,
             rate_limiter,
             is_io_engine_throttled: false,
+            in_flight: vec![0; num_queues],
             metrics: BlockMetricsPerDevice::alloc(state.id.clone()),
         })
     }
@@ -162,6 +170,7 @@ mod tests {
             cache_type: CacheType::Writeback,
             rate_limiter: None,
             file_engine_type: FileEngineType::default(),
+            num_queues: None,
         };
 
         let block = VirtioBlock::new(config).unwrap();
@@ -203,6 +212,7 @@ mod tests {
             cache_type: CacheType::Unsafe,
             rate_limiter: None,
             file_engine_type: FileEngineType::default(),
+            num_queues: None,
         };
 
         let block = VirtioBlock::new(config).unwrap();

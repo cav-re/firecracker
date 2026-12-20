@@ -11,26 +11,34 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::ops::Deref;
 use std::os::linux::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use block_io::FileEngine;
+use block_io::{DiskFiles, FileEngine};
 use serde::{Deserialize, Serialize};
 use vm_memory::ByteValued;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::io::async_io;
 use super::request::*;
-use super::{BLOCK_QUEUE_SIZES, SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io};
+use super::{
+    BLOCK_MAX_QUEUES, BLOCK_QUEUE_SIZE, BLOCK_SEG_MAX, DISCARD_SECTOR_ALIGNMENT,
+    MAX_DISCARD_SECTORS, SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io,
+};
 use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::block::CacheType;
 use crate::devices::virtio::block::virtio::metrics::{BlockDeviceMetrics, BlockMetricsPerDevice};
 use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_blk::{
-    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_RO, VIRTIO_BLK_ID_BYTES,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_ID_BYTES,
 };
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+
+/// The driver may place a request's descriptors in an indirect table (virtio 1.1, 2.6.5.3).
+pub const VIRTIO_RING_F_INDIRECT_DESC: u32 = 28;
 use crate::devices::virtio::queue::{InvalidAvailIdx, Queue};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::impl_device_type;
@@ -58,6 +66,8 @@ pub struct DiskProperties {
     pub file_engine: FileEngine,
     pub nsectors: u64,
     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
+    /// Whether holes can be punched in the image, so the device can offer discard.
+    pub is_discard_supported: bool,
 }
 
 impl DiskProperties {
@@ -68,6 +78,32 @@ impl DiskProperties {
             .write(!is_disk_read_only)
             .open(PathBuf::from(&disk_image_path))
             .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))
+    }
+
+    /// Opens the image buffered and again with `O_DIRECT`, which aligned requests go through so
+    /// that guest data stays out of the host page cache. A filesystem that refuses `O_DIRECT`,
+    /// such as tmpfs, leaves the drive buffered.
+    fn open_files(
+        disk_image_path: &str,
+        is_disk_read_only: bool,
+    ) -> Result<DiskFiles, VirtioBlockError> {
+        let buffered = Self::open_file(disk_image_path, is_disk_read_only)?;
+        let direct = OpenOptions::new()
+            .read(true)
+            .write(!is_disk_read_only)
+            .custom_flags(libc::O_DIRECT)
+            .open(PathBuf::from(&disk_image_path))
+            .inspect_err(|err| {
+                warn!("Drive {disk_image_path} stays buffered, O_DIRECT open failed: {err}")
+            })
+            .ok();
+        Ok(DiskFiles { buffered, direct })
+    }
+
+    /// Whether holes can be punched in a writable image: probed past its end, which changes
+    /// nothing.
+    fn can_punch_holes(files: &DiskFiles, is_disk_read_only: bool, disk_size: u64) -> bool {
+        !is_disk_read_only && block_io::sync_io::punch_hole(&files.buffered, disk_size, 1).is_ok()
     }
 
     // Helper function that gets the size of the file
@@ -95,16 +131,18 @@ impl DiskProperties {
         is_disk_read_only: bool,
         file_engine_type: FileEngineType,
     ) -> Result<Self, VirtioBlockError> {
-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
-        let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
-        let image_id = Self::build_disk_image_id(&disk_image);
+        let mut files = Self::open_files(&disk_image_path, is_disk_read_only)?;
+        let disk_size = Self::file_size(&disk_image_path, &mut files.buffered)?;
+        let image_id = Self::build_disk_image_id(&files.buffered);
+        let is_discard_supported = Self::can_punch_holes(&files, is_disk_read_only, disk_size);
 
         Ok(Self {
             file_path: disk_image_path,
-            file_engine: FileEngine::from_file(disk_image, file_engine_type)
+            file_engine: FileEngine::from_files(files, file_engine_type)
                 .map_err(VirtioBlockError::FileEngine)?,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
+            is_discard_supported,
         })
     }
 
@@ -114,12 +152,13 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
     ) -> Result<(), VirtioBlockError> {
-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
-        let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
+        let mut files = Self::open_files(&disk_image_path, is_disk_read_only)?;
+        let disk_size = Self::file_size(&disk_image_path, &mut files.buffered)?;
 
-        self.image_id = Self::build_disk_image_id(&disk_image);
+        self.image_id = Self::build_disk_image_id(&files.buffered);
+        self.is_discard_supported = Self::can_punch_holes(&files, is_disk_read_only, disk_size);
         self.file_engine
-            .update_file_path(disk_image)
+            .update_files(files)
             .map_err(VirtioBlockError::FileEngine)?;
         self.nsectors = disk_size >> SECTOR_SHIFT;
         self.file_path = disk_image_path;
@@ -159,10 +198,37 @@ impl DiskProperties {
     }
 }
 
+/// The device's configuration (virtio 1.2, 5.2.4), up to the fields it offers.
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 #[repr(C)]
 pub struct ConfigSpace {
     pub capacity: u64,
+    pub size_max: u32,
+    pub seg_max: u32,
+    pub geometry: [u8; 4],
+    pub blk_size: u32,
+    pub topology: [u8; 8],
+    pub writeback: u8,
+    pub unused0: u8,
+    pub num_queues: u16,
+    pub max_discard_sectors: u32,
+    pub max_discard_seg: u32,
+    pub discard_sector_alignment: u32,
+}
+
+impl ConfigSpace {
+    /// The configuration of a disk of `nsectors` served by `num_queues` queues.
+    pub fn new(nsectors: u64, num_queues: u16) -> Self {
+        ConfigSpace {
+            capacity: nsectors.to_le(),
+            num_queues: num_queues.to_le(),
+            seg_max: BLOCK_SEG_MAX.to_le(),
+            max_discard_sectors: MAX_DISCARD_SECTORS.to_le(),
+            max_discard_seg: 1u32.to_le(),
+            discard_sector_alignment: DISCARD_SECTOR_ALIGNMENT.to_le(),
+            ..Default::default()
+        }
+    }
 }
 
 // SAFETY: `ConfigSpace` contains only PODs in `repr(C)` or `repr(transparent)`, without padding.
@@ -197,6 +263,10 @@ pub struct VirtioBlockConfig {
     #[serde(default)]
     #[serde(rename = "io_engine")]
     pub file_engine_type: FileEngineType,
+    /// The number of request queues, 1 to 16. A guest gives each vCPU a queue of its own, up
+    /// to this number.
+    #[serde(default)]
+    pub num_queues: Option<u16>,
 }
 
 impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
@@ -214,6 +284,7 @@ impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
                 path_on_host: path_on_host.clone(),
                 rate_limiter: value.rate_limiter,
                 file_engine_type: value.file_engine_type.unwrap_or_default(),
+                num_queues: value.num_queues,
             })
         } else {
             Err(VirtioBlockError::Config)
@@ -233,6 +304,7 @@ impl From<VirtioBlockConfig> for BlockDeviceConfig {
             path_on_host: Some(value.path_on_host),
             rate_limiter: value.rate_limiter,
             file_engine_type: Some(value.file_engine_type),
+            num_queues: value.num_queues,
 
             socket: None,
         }
@@ -250,7 +322,7 @@ pub struct VirtioBlock {
 
     // Transport related fields.
     pub queues: Vec<Queue>,
-    pub queue_evts: [EventFd; 1],
+    pub queue_evts: Vec<EventFd>,
     pub device_state: DeviceState,
 
     // Implementation specific fields.
@@ -264,6 +336,9 @@ pub struct VirtioBlock {
     pub disk: DiskProperties,
     pub rate_limiter: RateLimiter,
     pub is_io_engine_throttled: bool,
+    /// Each queue's requests submitted to the I/O engine and not yet completed. While a queue has
+    /// any, the device takes its new requests when one completes, and the guest need not notify.
+    pub in_flight: Vec<u32>,
     pub metrics: Arc<BlockDeviceMetrics>,
 }
 
@@ -297,7 +372,14 @@ impl VirtioBlock {
             .map_err(VirtioBlockError::RateLimiter)?
             .unwrap_or_default();
 
-        let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+        let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
+            | (1u64 << VIRTIO_RING_F_EVENT_IDX)
+            | (1u64 << VIRTIO_RING_F_INDIRECT_DESC)
+            | (1u64 << VIRTIO_BLK_F_SEG_MAX);
+
+        if disk_properties.is_discard_supported {
+            avail_features |= 1u64 << VIRTIO_BLK_F_DISCARD;
+        }
 
         if config.cache_type == CacheType::Writeback {
             avail_features |= 1u64 << VIRTIO_BLK_F_FLUSH;
@@ -307,13 +389,23 @@ impl VirtioBlock {
             avail_features |= 1u64 << VIRTIO_BLK_F_RO;
         };
 
-        let queue_evts = [EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd)?];
+        let num_queues = config.num_queues.unwrap_or(1);
+        if !(1..=BLOCK_MAX_QUEUES).contains(&num_queues) {
+            return Err(VirtioBlockError::NumQueues(num_queues));
+        }
+        if num_queues > 1 {
+            avail_features |= 1u64 << VIRTIO_BLK_F_MQ;
+        }
 
-        let queues = BLOCK_QUEUE_SIZES.iter().map(|&s| Queue::new(s)).collect();
+        let queue_evts = (0..num_queues)
+            .map(|_| EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let config_space = ConfigSpace {
-            capacity: disk_properties.nsectors.to_le(),
-        };
+        let queues = (0..num_queues)
+            .map(|_| Queue::new(BLOCK_QUEUE_SIZE))
+            .collect();
+
+        let config_space = ConfigSpace::new(disk_properties.nsectors, num_queues);
 
         Ok(VirtioBlock {
             avail_features,
@@ -334,6 +426,7 @@ impl VirtioBlock {
             disk: disk_properties,
             rate_limiter,
             is_io_engine_throttled: false,
+            in_flight: vec![0; usize::from(num_queues)],
             metrics: BlockMetricsPerDevice::alloc(config.drive_id),
         })
     }
@@ -350,16 +443,22 @@ impl VirtioBlock {
             cache_type: self.cache_type,
             rate_limiter: rl.into_option(),
             file_engine_type: self.file_engine_type(),
+            num_queues: (self.num_queues() > 1).then_some(self.num_queues()),
         }
+    }
+
+    /// The number of request queues the device has.
+    pub fn num_queues(&self) -> u16 {
+        u16::try_from(self.queues.len()).unwrap()
     }
 
     /// Process a single event in the Virtio queue.
     ///
     /// This function is called by the event manager when the guest notifies us
     /// about new buffers in the queue.
-    pub(crate) fn process_queue_event(&mut self) {
+    pub(crate) fn process_queue_event(&mut self, queue_index: usize) {
         self.metrics.queue_event_count.inc();
-        if let Err(err) = self.queue_evts[0].read() {
+        if let Err(err) = self.queue_evts[queue_index].read() {
             error!("Failed to get queue event: {:?}", err);
             self.metrics.event_fails.inc();
         } else if self.rate_limiter.is_blocked() {
@@ -367,21 +466,24 @@ impl VirtioBlock {
         } else if self.is_io_engine_throttled {
             self.metrics.io_engine_throttled_events.inc();
         } else {
-            self.process_virtio_queues().unwrap()
+            self.process_queue(queue_index).unwrap()
         }
     }
 
     /// Process device virtio queue(s).
     pub fn process_virtio_queues(&mut self) -> Result<(), InvalidAvailIdx> {
-        self.process_queue(0)
+        for queue_index in 0..self.queues.len() {
+            self.process_queue(queue_index)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn process_rate_limiter_event(&mut self) {
         self.metrics.rate_limiter_event_count.inc();
         // Upon rate limiter event, call the rate limiter handler
-        // and restart processing the queue.
+        // and restart processing the queues.
         if self.rate_limiter.event_handler().is_ok() {
-            self.process_queue(0).unwrap()
+            self.process_virtio_queues().unwrap()
         }
     }
 
@@ -391,9 +493,23 @@ impl VirtioBlock {
         let active_state = self.device_state.active_state().unwrap();
 
         let queue = &mut self.queues[queue_index];
+        if !queue.ready {
+            return Ok(());
+        }
+        let queue_idx = u16::try_from(queue_index).unwrap();
         let mut used_any = false;
 
-        while let Some(head) = queue.pop_or_enable_notification()? {
+        loop {
+            // With requests in flight, a completion is coming that takes the guest's next
+            // requests, so the device leaves notifications off and spares the guest an exit per
+            // request. With none, it turns them on before it looks for the last time.
+            let head = match self.in_flight[queue_index] {
+                0 => queue.pop_or_enable_notification()?,
+                _ => queue.pop()?,
+            };
+            let Some(head) = head else {
+                break;
+            };
             self.metrics.remaining_reqs_count.add(queue.len().into());
             let processing_result =
                 match Request::parse(&head, &active_state.mem, self.disk.nsectors) {
@@ -408,6 +524,7 @@ impl VirtioBlock {
 
                         request.process(
                             &mut self.disk,
+                            queue_idx,
                             head.index,
                             &active_state.mem,
                             &self.metrics,
@@ -418,13 +535,14 @@ impl VirtioBlock {
                         self.metrics.execute_fails.inc();
                         ProcessingResult::Executed(FinishedRequest {
                             num_bytes_to_mem: 0,
+                            queue_idx,
                             desc_idx: head.index,
                         })
                     }
                 };
 
             match processing_result {
-                ProcessingResult::Submitted => {}
+                ProcessingResult::Submitted => self.in_flight[queue_index] += 1,
                 ProcessingResult::Throttled => {
                     queue.undo_pop();
                     self.is_io_engine_throttled = true;
@@ -448,7 +566,7 @@ impl VirtioBlock {
         if used_any && queue.prepare_kick() {
             active_state
                 .interrupt
-                .trigger(VirtioInterruptType::Queue(0))
+                .trigger(VirtioInterruptType::Queue(queue_idx))
                 .unwrap_or_else(|_| {
                     self.metrics.event_fails.inc();
                 });
@@ -467,12 +585,18 @@ impl VirtioBlock {
         Ok(())
     }
 
-    fn process_async_completion_queue(&mut self) {
-        let engine = unwrap_async_file_engine_or_return!(&mut self.disk.file_engine);
+    /// Completes the requests the I/O engine finished, and returns the queues they came from, a
+    /// bit each.
+    fn process_async_completion_queue(&mut self) -> u32 {
+        let FileEngine::Async(engine) = &mut self.disk.file_engine else {
+            error!("The block device doesn't use an async IO engine");
+            return 0;
+        };
 
         // This is safe since we checked in the event handler that the device is activated.
         let active_state = self.device_state.active_state().unwrap();
-        let queue = &mut self.queues[0];
+        // The queues that completed a request, a bit each.
+        let mut used = 0u32;
 
         loop {
             match engine.pop(&active_state.mem) {
@@ -495,6 +619,11 @@ impl VirtioBlock {
                         ),
                     };
                     let finished = pending.finish(&active_state.mem, res, &self.metrics);
+                    let Some(queue) = self.queues.get_mut(usize::from(finished.queue_idx)) else {
+                        continue;
+                    };
+                    used |= 1 << finished.queue_idx;
+                    self.in_flight[usize::from(finished.queue_idx)] -= 1;
                     queue
                         .add_used(finished.desc_idx, finished.num_bytes_to_mem)
                         .unwrap_or_else(|err| {
@@ -506,16 +635,22 @@ impl VirtioBlock {
                 }
             }
         }
-        queue.advance_used_ring_idx();
 
-        if queue.prepare_kick() {
-            active_state
-                .interrupt
-                .trigger(VirtioInterruptType::Queue(0))
-                .unwrap_or_else(|_| {
-                    self.metrics.event_fails.inc();
-                });
+        for (queue_idx, queue) in (0u16..).zip(self.queues.iter_mut()) {
+            if used & (1 << queue_idx) == 0 {
+                continue;
+            }
+            queue.advance_used_ring_idx();
+            if queue.prepare_kick() {
+                active_state
+                    .interrupt
+                    .trigger(VirtioInterruptType::Queue(queue_idx))
+                    .unwrap_or_else(|_| {
+                        self.metrics.event_fails.inc();
+                    });
+            }
         }
+        used
     }
 
     pub fn process_async_completion_event(&mut self) {
@@ -524,11 +659,19 @@ impl VirtioBlock {
         if let Err(err) = engine.completion_evt().read() {
             error!("Failed to get async completion event: {:?}", err);
         } else {
-            self.process_async_completion_queue();
+            let used = self.process_async_completion_queue();
 
             if self.is_io_engine_throttled {
                 self.is_io_engine_throttled = false;
-                self.process_queue(0).unwrap()
+                self.process_virtio_queues().unwrap()
+            } else if !self.rate_limiter.is_blocked() {
+                // Take what the guest queued meanwhile on the queues that completed requests,
+                // and turn notifications back on for one left with nothing in flight.
+                for queue_index in 0..self.queues.len() {
+                    if used & (1 << queue_index) != 0 {
+                        self.process_queue(queue_index).unwrap()
+                    }
+                }
             }
         }
     }
@@ -651,7 +794,9 @@ impl VirtioDevice for VirtioBlock {
         mem: GuestMemoryMmap,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> Result<(), ActivateError> {
-        for q in self.queues.iter_mut() {
+        // A guest with fewer vCPUs than the device has queues sets up only as many queues; the
+        // rest stay unused.
+        for q in self.queues.iter_mut().filter(|q| q.ready) {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
         }
@@ -726,6 +871,7 @@ mod tests {
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
             file_engine_type: Default::default(),
+            num_queues: None,
 
             socket: None,
         };
@@ -741,6 +887,7 @@ mod tests {
             path_on_host: None,
             rate_limiter: None,
             file_engine_type: Default::default(),
+            num_queues: None,
 
             socket: Some("sock".to_string()),
         };
@@ -756,6 +903,7 @@ mod tests {
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
             file_engine_type: Default::default(),
+            num_queues: None,
 
             socket: Some("sock".to_string()),
         };
@@ -795,7 +943,13 @@ mod tests {
 
             assert_eq!(block.device_type(), VirtioDeviceType::Block);
 
-            let features: u64 = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+            let mut features: u64 = (1u64 << VIRTIO_F_VERSION_1)
+                | (1u64 << VIRTIO_RING_F_EVENT_IDX)
+                | (1u64 << VIRTIO_RING_F_INDIRECT_DESC)
+                | (1u64 << VIRTIO_BLK_F_SEG_MAX);
+            if block.disk.is_discard_supported {
+                features |= 1u64 << VIRTIO_BLK_F_DISCARD;
+            }
 
             assert_eq!(
                 block.avail_features_by_page(0),
@@ -824,11 +978,14 @@ mod tests {
             // This will read the number of sectors.
             // The block's backing file size is 0x1000, so there are 8 (4096/512) sectors.
             // The config space is little endian.
-            let expected_config_space = ConfigSpace { capacity: 8 };
+            let expected_config_space = ConfigSpace::new(8, 1);
             assert_eq!(actual_config_space, expected_config_space);
 
             // Invalid read.
-            let expected_config_space = ConfigSpace { capacity: 696969 };
+            let expected_config_space = ConfigSpace {
+                capacity: 696969,
+                ..Default::default()
+            };
             actual_config_space = expected_config_space;
             block.read_config(
                 std::mem::size_of::<ConfigSpace>() as u64 + 1,
@@ -845,7 +1002,10 @@ mod tests {
         for engine in [FileEngineType::Sync, FileEngineType::Async] {
             let mut block = default_block(engine);
 
-            let expected_config_space = ConfigSpace { capacity: 696969 };
+            let expected_config_space = ConfigSpace {
+                capacity: 696969,
+                ..Default::default()
+            };
             block.write_config(0, expected_config_space.as_slice());
 
             let mut actual_config_space = ConfigSpace::default();
@@ -855,6 +1015,7 @@ mod tests {
             // If privileged user writes to `/dev/mem`, in block config space - byte by byte.
             let expected_config_space = ConfigSpace {
                 capacity: 0x1122334455667788,
+                ..Default::default()
             };
             let expected_config_space_slice = expected_config_space.as_slice();
             for (i, b) in expected_config_space_slice.iter().enumerate() {
@@ -866,6 +1027,7 @@ mod tests {
             // Invalid write.
             let new_config_space = ConfigSpace {
                 capacity: 0xDEADBEEF,
+                ..Default::default()
             };
             block.write_config(5, new_config_space.as_slice());
             // Make sure nothing got written.

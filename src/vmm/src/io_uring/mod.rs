@@ -26,7 +26,13 @@ use vmm_sys_util::syscall::SyscallReturnCode;
 use crate::io_uring::generated::io_uring_register_op;
 
 // IO_uring operations that we require to be supported by the host kernel.
-const REQUIRED_OPS: [OpCode; 2] = [OpCode::Read, OpCode::Write];
+const REQUIRED_OPS: [OpCode; 5] = [
+    OpCode::Read,
+    OpCode::Write,
+    OpCode::Readv,
+    OpCode::Writev,
+    OpCode::Fallocate,
+];
 // Taken from linux/fs/io_uring.c
 const IORING_MAX_FIXED_FILES: usize = 1 << 15;
 
@@ -109,23 +115,32 @@ impl<T: Debug> IoUring<T> {
         restrictions: Vec<Restriction>,
         eventfd: Option<RawFd>,
     ) -> Result<Self, IoUringError> {
-        let mut params = io_uring_params {
-            // Create the ring as disabled, so that we may register restrictions.
-            flags: generated::IORING_SETUP_R_DISABLED,
-
-            ..Default::default()
+        // Create the ring as disabled, so that we may register restrictions. Completions run
+        // when the thread next enters the kernel rather than interrupting it with an IPI
+        // (`COOP_TASKRUN`, Linux 5.19), which a kernel without it refuses with EINVAL.
+        let setup = |flags| {
+            let mut params = io_uring_params {
+                flags,
+                ..Default::default()
+            };
+            // SAFETY: Safe because values are valid and we check the return value.
+            SyscallReturnCode(unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_setup,
+                    num_entries,
+                    &mut params as *mut io_uring_params,
+                )
+            })
+            .into_result()
+            .map(|fd| (fd, params))
         };
-
-        // SAFETY: Safe because values are valid and we check the return value.
-        let fd = SyscallReturnCode(unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_setup,
-                num_entries,
-                &mut params as *mut io_uring_params,
-            )
-        })
-        .into_result()
-        .map_err(IoUringError::Setup)?;
+        let (fd, params) =
+            setup(generated::IORING_SETUP_R_DISABLED | generated::IORING_SETUP_COOP_TASKRUN)
+                .or_else(|err| match err.raw_os_error() {
+                    Some(libc::EINVAL) => setup(generated::IORING_SETUP_R_DISABLED),
+                    _ => Err(err),
+                })
+                .map_err(IoUringError::Setup)?;
         // Safe to unwrap because the fd is valid.
         let fd = RawFd::try_from(fd).unwrap();
 

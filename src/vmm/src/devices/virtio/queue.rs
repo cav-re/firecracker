@@ -14,6 +14,7 @@ use crate::vstate::memory::{Bitmap, ByteValued, GuestAddress, GuestMemory};
 
 pub const VIRTQ_DESC_F_NEXT: u16 = 0x1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 0x2;
+pub const VIRTQ_DESC_F_INDIRECT: u16 = 0x4;
 
 /// Max size of virtio queues offered by firecracker's virtio devices.
 pub(super) const FIRECRACKER_MAX_QUEUE_SIZE: u16 = 256;
@@ -152,6 +153,31 @@ impl DescriptorChain {
     /// Write only means the emulated device can write and the driver can read.
     pub fn is_write_only(&self) -> bool {
         self.flags & VIRTQ_DESC_F_WRITE != 0
+    }
+
+    /// If the driver placed this chain in an indirect table this descriptor points to.
+    pub fn is_indirect(&self) -> bool {
+        self.flags & VIRTQ_DESC_F_INDIRECT != 0
+    }
+
+    /// The chain held in the indirect table this descriptor points to, starting at the table's
+    /// first entry. `None` if the descriptor is not indirect, or its table is empty, not a whole
+    /// number of descriptors, misaligned or not in one guest memory region. The table's entries
+    /// may not be indirect themselves (virtio 1.1, 2.6.5.3.1); the caller refuses one that is.
+    pub fn indirect_chain<M: GuestMemory>(&self, mem: &M) -> Option<Self> {
+        let entry = std::mem::size_of::<Descriptor>();
+        let len = u64_to_usize(u64::from(self.len));
+        if !self.is_indirect() || len == 0 || len % entry != 0 {
+            return None;
+        }
+        let size = u16::try_from(len / entry).ok()?;
+        // Guest memory regions are page aligned, so the guest address's alignment is the host's.
+        if self.addr.0 % (std::mem::align_of::<Descriptor>() as u64) != 0 {
+            return None;
+        }
+        let slice = mem.get_slice(self.addr, len).ok()?;
+        let table = slice.ptr_guard().as_ptr().cast::<Descriptor>();
+        DescriptorChain::checked_new(table, size, 0)
     }
 
     /// Gets the next descriptor in this descriptor chain, if there is one.
@@ -337,6 +363,14 @@ impl Queue {
         Ok(slice.ptr_guard_mut().as_ptr().cast())
     }
 
+    /// Refuses a size above the maximum, zero, or not a power of two.
+    pub fn check_size(&self) -> Result<(), QueueError> {
+        if self.size > self.max_size || self.size == 0 || (self.size & (self.size - 1)) != 0 {
+            return Err(QueueError::InvalidSize(self.size));
+        }
+        Ok(())
+    }
+
     /// Set up pointers to the queue objects in the guest memory
     /// and mark memory dirty for those objects
     pub fn initialize<M: GuestMemory>(&mut self, mem: &M) -> Result<(), QueueError> {
@@ -344,9 +378,7 @@ impl Queue {
             return Err(QueueError::NotReady);
         }
 
-        if self.size > self.max_size || self.size == 0 || (self.size & (self.size - 1)) != 0 {
-            return Err(QueueError::InvalidSize(self.size));
-        }
+        self.check_size()?;
 
         // All the below pointers are verified to be aligned properly; otherwise some methods (e.g.
         // `read_volatile()`) will panic. Such an unalignment is possible when restored from a

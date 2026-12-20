@@ -1253,6 +1253,15 @@ definitions:
           This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
         enum: ["Sync", "Async"]
         default: "Sync"
+      num_queues:
+        type: integer
+        description:
+          Number of request queues, 1 to 16. A guest gives each vCPU a queue of its own,
+          up to this number.
+          This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
+        minimum: 1
+        maximum: 16
+        default: 1
 
       # VhostUserBlock specific parameters
       socket:

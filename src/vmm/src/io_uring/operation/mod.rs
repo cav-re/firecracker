@@ -29,6 +29,12 @@ pub enum OpCode {
     Write = io_uring_op::IORING_OP_WRITE as u8,
     /// Fsync operation.
     Fsync = io_uring_op::IORING_OP_FSYNC as u8,
+    /// Vectored read operation.
+    Readv = io_uring_op::IORING_OP_READV as u8,
+    /// Vectored write operation.
+    Writev = io_uring_op::IORING_OP_WRITEV as u8,
+    /// Fallocate operation.
+    Fallocate = io_uring_op::IORING_OP_FALLOCATE as u8,
 }
 
 // Useful for outputting errors.
@@ -38,6 +44,9 @@ impl From<OpCode> for &'static str {
             OpCode::Read => "read",
             OpCode::Write => "write",
             OpCode::Fsync => "fsync",
+            OpCode::Readv => "readv",
+            OpCode::Writev => "writev",
+            OpCode::Fallocate => "fallocate",
         }
     }
 }
@@ -94,6 +103,46 @@ impl<T: Debug> Operation<T> {
             opcode: OpCode::Write,
             addr: Some(addr),
             len: Some(len),
+            flags: 0,
+            offset: Some(offset),
+            user_data,
+        }
+    }
+
+    /// Construct a vectored read operation into the `count` iovecs at `iovecs`.
+    pub fn readv(fd: FixedFd, iovecs: usize, count: u32, offset: u64, user_data: T) -> Self {
+        Self {
+            fd,
+            opcode: OpCode::Readv,
+            addr: Some(iovecs),
+            len: Some(count),
+            flags: 0,
+            offset: Some(offset),
+            user_data,
+        }
+    }
+
+    /// Construct a vectored write operation from the `count` iovecs at `iovecs`.
+    pub fn writev(fd: FixedFd, iovecs: usize, count: u32, offset: u64, user_data: T) -> Self {
+        Self {
+            fd,
+            opcode: OpCode::Writev,
+            addr: Some(iovecs),
+            len: Some(count),
+            flags: 0,
+            offset: Some(offset),
+            user_data,
+        }
+    }
+
+    /// Construct a fallocate operation of `mode` over `len` bytes at `offset`. io_uring takes
+    /// the length in the address field and the mode in the length field.
+    pub fn fallocate(fd: FixedFd, mode: u32, offset: u64, len: u64, user_data: T) -> Self {
+        Self {
+            fd,
+            opcode: OpCode::Fallocate,
+            addr: Some(usize::try_from(len).unwrap()),
+            len: Some(mode),
             flags: 0,
             offset: Some(offset),
             user_data,

@@ -22,13 +22,23 @@ use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
 pub const SECTOR_SHIFT: u8 = 9;
 /// Size of block sector.
 pub const SECTOR_SIZE: u32 = (0x01_u32) << SECTOR_SHIFT;
-/// The number of queues of block device.
-pub const BLOCK_NUM_QUEUES: usize = 1;
-pub const BLOCK_QUEUE_SIZES: [u16; BLOCK_NUM_QUEUES] = [FIRECRACKER_MAX_QUEUE_SIZE];
-// The virtio queue can hold up to 256 descriptors, but 1 request spreads across 2-3 descriptors.
-// So we can use 128 IO_URING entries without ever triggering a FullSq Error.
+/// The most queues a block device may have.
+pub const BLOCK_MAX_QUEUES: u16 = 16;
+/// The size of each of a block device's queues.
+pub const BLOCK_QUEUE_SIZE: u16 = FIRECRACKER_MAX_QUEUE_SIZE;
+/// The most data segments a request may have, offered as `seg_max`: a request without an
+/// indirect table takes a descriptor for each, one for its header and one for its status.
+pub const BLOCK_SEG_MAX: u32 = FIRECRACKER_MAX_QUEUE_SIZE as u32 - 2;
+// With indirect descriptors a request takes one entry of its queue and one io_uring operation.
+// The device's queues share the ring; when they have more requests in flight than it holds, the
+// device waits for completions before taking more (`is_io_engine_throttled`).
 /// Maximum number of io uring entries we allow in the queue.
-pub const IO_URING_NUM_ENTRIES: u16 = 128;
+pub const IO_URING_NUM_ENTRIES: u16 = FIRECRACKER_MAX_QUEUE_SIZE;
+/// The most sectors one discard may cover.
+pub const MAX_DISCARD_SECTORS: u32 = u32::MAX;
+/// The alignment, in sectors, the guest gives its discards: 4 KiB, the block size of the host
+/// filesystems an image lives on, which frees whole blocks rather than zeroing parts of them.
+pub const DISCARD_SECTOR_ALIGNMENT: u32 = 8;
 
 /// Errors the block device can trigger.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -61,6 +71,8 @@ pub enum VirtioBlockError {
     Interrupt(std::io::Error),
     /// Error coming from the rate limiter: {0}
     RateLimiter(std::io::Error),
+    /// Invalid number of queues: {0}, a block device takes 1 to 16
+    NumQueues(u16),
     /// Persistence error: {0}
     Persist(crate::devices::virtio::persist::PersistError),
 }
