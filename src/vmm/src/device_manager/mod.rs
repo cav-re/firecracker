@@ -892,6 +892,7 @@ pub(crate) mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
             socket: None,
         }
     }

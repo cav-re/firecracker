@@ -1262,6 +1262,15 @@ definitions:
         minimum: 1
         maximum: 16
         default: 1
+      poll_us:
+        type: integer
+        description:
+          Microseconds a request queue of a drive on the Async engine is polled for the
+          guest's next requests after the drive completes some, sparing the guest a VM exit
+          per request at low queue depth. 0 turns polling off.
+          This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
+        minimum: 0
+        default: 0
 
       # VhostUserBlock specific parameters
       socket:

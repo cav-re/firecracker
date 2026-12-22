@@ -38,6 +38,10 @@ impl SyncFileEngine {
         &self.files.buffered
     }
 
+    pub fn files(&self) -> &DiskFiles {
+        &self.files
+    }
+
     /// Update the backing file of the engine
     pub fn update_files(&mut self, files: DiskFiles) {
         self.files = files

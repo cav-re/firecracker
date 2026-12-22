@@ -437,6 +437,7 @@ fn test_preboot_load_snap_disallowed_after_boot_resources() {
         rate_limiter: None,
         file_engine_type: None,
         num_queues: None,
+        poll_us: None,
 
         socket: None,
     };

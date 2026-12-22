@@ -1,5 +1,7 @@
 // Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+use std::os::fd::AsRawFd;
+
 use event_manager::{EventOps, Events, MutEventSubscriber};
 use vmm_sys_util::epoll::EventSet;
 
@@ -15,7 +17,21 @@ impl VirtioBlock {
     /// Queue `i` notifies with `PROCESS_QUEUE + i`.
     const PROCESS_QUEUE: u32 = 4;
 
-    fn register_runtime_events(&self, ops: &mut EventOps) {
+    fn register_runtime_events(&mut self, ops: &mut EventOps) {
+        let limiter_fd = self.rate_limiter.lock().unwrap().as_raw_fd();
+        if let Err(err) = ops.add(Events::with_data_raw(
+            limiter_fd,
+            Self::PROCESS_RATE_LIMITER,
+            EventSet::IN,
+        )) {
+            error!("Failed to register ratelimiter event: {}", err);
+        }
+        // Queue threads take the queue and completion events; until they are spawned, the
+        // device waits.
+        if self.io_threads {
+            self.start_workers();
+            return;
+        }
         for (i, queue_evt) in (0u32..).zip(&self.queue_evts) {
             if let Err(err) = ops.add(Events::with_data(
                 queue_evt,
@@ -24,13 +40,6 @@ impl VirtioBlock {
             )) {
                 error!("Failed to register queue event: {}", err);
             }
-        }
-        if let Err(err) = ops.add(Events::with_data(
-            &self.rate_limiter,
-            Self::PROCESS_RATE_LIMITER,
-            EventSet::IN,
-        )) {
-            error!("Failed to register ratelimiter event: {}", err);
         }
         if let FileEngine::Async(ref engine) = self.disk.file_engine
             && let Err(err) = ops.add(Events::with_data(
@@ -53,7 +62,7 @@ impl VirtioBlock {
         }
     }
 
-    fn process_activate_event(&self, ops: &mut EventOps) {
+    fn process_activate_event(&mut self, ops: &mut EventOps) {
         if let Err(err) = self.activate_evt.read() {
             error!("Failed to consume block activate event: {:?}", err);
         }

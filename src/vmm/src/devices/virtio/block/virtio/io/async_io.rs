@@ -114,6 +114,10 @@ impl AsyncFileEngine {
         &self.files.buffered
     }
 
+    pub fn files(&self) -> &DiskFiles {
+        &self.files
+    }
+
     pub fn completion_evt(&self) -> &EventFd {
         &self.completion_evt
     }

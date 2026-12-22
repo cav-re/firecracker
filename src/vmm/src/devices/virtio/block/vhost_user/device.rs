@@ -101,6 +101,7 @@ impl From<VhostUserBlockConfig> for BlockDeviceConfig {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: Some(value.socket),
         }
@@ -414,6 +415,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: Some("sock".to_string()),
         };
@@ -430,6 +432,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: Some(FileEngineType::Sync),
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -446,6 +449,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: Some(FileEngineType::Sync),
             num_queues: None,
+            poll_us: None,
 
             socket: Some("sock".to_string()),
         };

@@ -644,6 +644,7 @@ mod tests {
                 rate_limiter: Some(RateLimiterConfig::default()),
                 file_engine_type: None,
                 num_queues: None,
+                poll_us: None,
 
                 socket: None,
             },

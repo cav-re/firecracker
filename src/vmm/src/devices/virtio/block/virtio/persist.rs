@@ -3,6 +3,8 @@
 
 //! Defines the structures needed for saving/restoring block devices.
 
+use std::sync::{Arc, Mutex};
+
 use device::ConfigSpace;
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
@@ -60,6 +62,7 @@ pub struct VirtioBlockState {
     pub virtio_state: VirtioDeviceState,
     rate_limiter_state: RateLimiterState,
     file_engine_type: FileEngineTypeState,
+    poll_us: u32,
 }
 
 impl Persist<'_> for VirtioBlock {
@@ -76,8 +79,9 @@ impl Persist<'_> for VirtioBlock {
             root_device: self.root_device,
             disk_path: self.disk.file_path.clone(),
             virtio_state: VirtioDeviceState::from_device(self),
-            rate_limiter_state: self.rate_limiter.save(),
+            rate_limiter_state: self.rate_limiter.lock().unwrap().save(),
             file_engine_type: FileEngineTypeState::from(self.file_engine_type()),
+            poll_us: u32::try_from(self.poll.as_micros()).unwrap_or(u32::MAX),
         }
     }
 
@@ -137,11 +141,14 @@ impl Persist<'_> for VirtioBlock {
             root_device: state.root_device,
             read_only: is_read_only,
 
+            io_threads: disk_properties.file_engine_type() == FileEngineType::Async,
             disk: disk_properties,
-            rate_limiter,
+            rate_limiter: Arc::new(Mutex::new(rate_limiter)),
             is_io_engine_throttled: false,
             in_flight: vec![0; num_queues],
             metrics: BlockMetricsPerDevice::alloc(state.id.clone()),
+            workers: Vec::new(),
+            poll: std::time::Duration::from_micros(state.poll_us.into()),
         })
     }
 }
@@ -171,6 +178,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: FileEngineType::default(),
             num_queues: None,
+            poll_us: None,
         };
 
         let block = VirtioBlock::new(config).unwrap();
@@ -213,6 +221,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: FileEngineType::default(),
             num_queues: None,
+            poll_us: None,
         };
 
         let block = VirtioBlock::new(config).unwrap();

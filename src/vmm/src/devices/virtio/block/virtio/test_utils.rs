@@ -59,6 +59,7 @@ pub fn default_block_with_path(path: String, file_engine_type: FileEngineType) -
         }),
         file_engine_type,
         num_queues: None,
+        poll_us: None,
     };
 
     // The default block device is read-write and non-root.
@@ -70,11 +71,11 @@ pub fn set_queue(blk: &mut VirtioBlock, idx: usize, q: Queue) {
 }
 
 pub fn set_rate_limiter(blk: &mut VirtioBlock, rl: RateLimiter) {
-    blk.rate_limiter = rl;
+    *blk.rate_limiter.lock().unwrap() = rl;
 }
 
-pub fn rate_limiter(blk: &mut VirtioBlock) -> &RateLimiter {
-    &blk.rate_limiter
+pub fn rate_limiter(blk: &mut VirtioBlock) -> std::sync::MutexGuard<'_, RateLimiter> {
+    blk.rate_limiter.lock().unwrap()
 }
 
 #[cfg(test)]

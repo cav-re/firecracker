@@ -80,6 +80,17 @@ impl Block {
         }
     }
 
+    /// Spawns the queue threads of a drive on the io_uring engine, confined by `filter`.
+    pub fn serve(
+        &mut self,
+        filter: std::sync::Arc<crate::seccomp::BpfProgram>,
+    ) -> Result<(), BlockError> {
+        match self {
+            Self::Virtio(b) => b.serve(filter).map_err(BlockError::VirtioBackend),
+            Self::VhostUser(_) => Ok(()),
+        }
+    }
+
     pub fn process_virtio_queues(&mut self) -> Result<(), InvalidAvailIdx> {
         match self {
             Self::Virtio(b) => b.process_virtio_queues(),
@@ -204,6 +215,13 @@ impl VirtioDevice for Block {
         match self {
             Self::Virtio(b) => b.device_state.is_activated(),
             Self::VhostUser(b) => b.device_state.is_activated(),
+        }
+    }
+
+    fn kick(&mut self) {
+        match self {
+            Self::Virtio(b) => b.kick(),
+            Self::VhostUser(b) => b.kick(),
         }
     }
 

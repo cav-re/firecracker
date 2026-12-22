@@ -13,15 +13,17 @@ use std::ops::Deref;
 use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use block_io::{DiskFiles, FileEngine};
 use serde::{Deserialize, Serialize};
 use vm_memory::ByteValued;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::io::async_io;
+use super::lane::{Lane, complete};
 use super::request::*;
+use super::worker::{Job, Worker};
 use super::{
     BLOCK_MAX_QUEUES, BLOCK_QUEUE_SIZE, BLOCK_SEG_MAX, DISCARD_SECTOR_ALIGNMENT,
     MAX_DISCARD_SECTORS, SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io,
@@ -44,6 +46,7 @@ use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::impl_device_type;
 use crate::logger::{IncMetric, error, warn};
 use crate::rate_limiter::{BucketUpdate, RateLimiter};
+use crate::seccomp::BpfProgram;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::RateLimiterConfig;
 use crate::vmm_config::drive::BlockDeviceConfig;
@@ -143,6 +146,28 @@ impl DiskProperties {
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
             is_discard_supported,
+        })
+    }
+
+    /// Which engine serves the image.
+    pub fn file_engine_type(&self) -> FileEngineType {
+        match self.file_engine {
+            FileEngine::Sync(_) => FileEngineType::Sync,
+            FileEngine::Async(_) => FileEngineType::Async,
+        }
+    }
+
+    /// The same image with an engine of its own over the same open files.
+    pub fn share(&self) -> Result<Self, VirtioBlockError> {
+        Ok(Self {
+            file_path: self.file_path.clone(),
+            file_engine: self
+                .file_engine
+                .share()
+                .map_err(VirtioBlockError::FileEngine)?,
+            nsectors: self.nsectors,
+            image_id: self.image_id,
+            is_discard_supported: self.is_discard_supported,
         })
     }
 
@@ -267,6 +292,10 @@ pub struct VirtioBlockConfig {
     /// to this number.
     #[serde(default)]
     pub num_queues: Option<u16>,
+    /// How long, in microseconds, a queue thread polls its queue for the guest's next requests
+    /// after returning some.
+    #[serde(default)]
+    pub poll_us: Option<u32>,
 }
 
 impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
@@ -285,6 +314,7 @@ impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
                 rate_limiter: value.rate_limiter,
                 file_engine_type: value.file_engine_type.unwrap_or_default(),
                 num_queues: value.num_queues,
+                poll_us: value.poll_us,
             })
         } else {
             Err(VirtioBlockError::Config)
@@ -305,6 +335,7 @@ impl From<VirtioBlockConfig> for BlockDeviceConfig {
             rate_limiter: value.rate_limiter,
             file_engine_type: Some(value.file_engine_type),
             num_queues: value.num_queues,
+            poll_us: value.poll_us,
 
             socket: None,
         }
@@ -334,12 +365,20 @@ pub struct VirtioBlock {
 
     // Host file and properties.
     pub disk: DiskProperties,
-    pub rate_limiter: RateLimiter,
+    pub rate_limiter: Arc<Mutex<RateLimiter>>,
     pub is_io_engine_throttled: bool,
     /// Each queue's requests submitted to the I/O engine and not yet completed. While a queue has
     /// any, the device takes its new requests when one completes, and the guest need not notify.
     pub in_flight: Vec<u32>,
     pub metrics: Arc<BlockDeviceMetrics>,
+    /// Whether the queues are served on threads of their own ([`Self::serve`]) rather than on the
+    /// VMM thread: the io_uring engine on a drive present at boot or restore. A drive attached
+    /// later, when the VMM thread can no longer spawn threads, is served on the VMM thread.
+    pub io_threads: bool,
+    /// The queue threads, once spawned.
+    pub workers: Vec<Worker>,
+    /// How long a queue thread polls the queue after returning requests to the guest.
+    pub poll: Duration,
 }
 
 macro_rules! unwrap_async_file_engine_or_return {
@@ -423,17 +462,20 @@ impl VirtioBlock {
             root_device: config.is_root_device,
             read_only: config.is_read_only,
 
+            io_threads: false,
             disk: disk_properties,
-            rate_limiter,
+            rate_limiter: Arc::new(Mutex::new(rate_limiter)),
             is_io_engine_throttled: false,
             in_flight: vec![0; usize::from(num_queues)],
             metrics: BlockMetricsPerDevice::alloc(config.drive_id),
+            workers: Vec::new(),
+            poll: Duration::from_micros(config.poll_us.unwrap_or(0).into()),
         })
     }
 
     /// Returns a copy of a device config
     pub fn config(&self) -> VirtioBlockConfig {
-        let rl: RateLimiterConfig = (&self.rate_limiter).into();
+        let rl: RateLimiterConfig = (&*self.rate_limiter.lock().unwrap()).into();
         VirtioBlockConfig {
             drive_id: self.id.clone(),
             path_on_host: self.disk.file_path.clone(),
@@ -444,6 +486,8 @@ impl VirtioBlock {
             rate_limiter: rl.into_option(),
             file_engine_type: self.file_engine_type(),
             num_queues: (self.num_queues() > 1).then_some(self.num_queues()),
+            poll_us: (!self.poll.is_zero())
+                .then(|| u32::try_from(self.poll.as_micros()).unwrap_or(u32::MAX)),
         }
     }
 
@@ -461,7 +505,7 @@ impl VirtioBlock {
         if let Err(err) = self.queue_evts[queue_index].read() {
             error!("Failed to get queue event: {:?}", err);
             self.metrics.event_fails.inc();
-        } else if self.rate_limiter.is_blocked() {
+        } else if self.rate_limiter.lock().unwrap().is_blocked() {
             self.metrics.rate_limiter_throttled_events.inc();
         } else if self.is_io_engine_throttled {
             self.metrics.io_engine_throttled_events.inc();
@@ -482,8 +526,13 @@ impl VirtioBlock {
         self.metrics.rate_limiter_event_count.inc();
         // Upon rate limiter event, call the rate limiter handler
         // and restart processing the queues.
-        if self.rate_limiter.event_handler().is_ok() {
+        if self.rate_limiter.lock().unwrap().event_handler().is_err() {
+            return;
+        }
+        if self.workers.is_empty() {
             self.process_virtio_queues().unwrap()
+        } else {
+            self.workers.iter().for_each(Worker::kick);
         }
     }
 
@@ -491,98 +540,19 @@ impl VirtioBlock {
     pub fn process_queue(&mut self, queue_index: usize) -> Result<(), InvalidAvailIdx> {
         // This is safe since we checked in the event handler that the device is activated.
         let active_state = self.device_state.active_state().unwrap();
-
-        let queue = &mut self.queues[queue_index];
-        if !queue.ready {
-            return Ok(());
+        Lane {
+            queue: &mut self.queues[queue_index],
+            queue_idx: u16::try_from(queue_index).unwrap(),
+            in_flight: &mut self.in_flight[queue_index],
+            disk: &mut self.disk,
+            rate_limiter: &self.rate_limiter,
+            io_throttled: &mut self.is_io_engine_throttled,
+            mem: &active_state.mem,
+            interrupt: active_state.interrupt.as_ref(),
+            metrics: &self.metrics,
         }
-        let queue_idx = u16::try_from(queue_index).unwrap();
-        let mut used_any = false;
-
-        loop {
-            // With requests in flight, a completion is coming that takes the guest's next
-            // requests, so the device leaves notifications off and spares the guest an exit per
-            // request. With none, it turns them on before it looks for the last time.
-            let head = match self.in_flight[queue_index] {
-                0 => queue.pop_or_enable_notification()?,
-                _ => queue.pop()?,
-            };
-            let Some(head) = head else {
-                break;
-            };
-            self.metrics.remaining_reqs_count.add(queue.len().into());
-            let processing_result =
-                match Request::parse(&head, &active_state.mem, self.disk.nsectors) {
-                    Ok(request) => {
-                        if request.rate_limit(&mut self.rate_limiter) {
-                            // Stop processing the queue and return this descriptor chain to the
-                            // avail ring, for later processing.
-                            queue.undo_pop();
-                            self.metrics.rate_limiter_throttled_events.inc();
-                            break;
-                        }
-
-                        request.process(
-                            &mut self.disk,
-                            queue_idx,
-                            head.index,
-                            &active_state.mem,
-                            &self.metrics,
-                        )
-                    }
-                    Err(err) => {
-                        error!("Failed to parse available descriptor chain: {:?}", err);
-                        self.metrics.execute_fails.inc();
-                        ProcessingResult::Executed(FinishedRequest {
-                            num_bytes_to_mem: 0,
-                            queue_idx,
-                            desc_idx: head.index,
-                        })
-                    }
-                };
-
-            match processing_result {
-                ProcessingResult::Submitted => self.in_flight[queue_index] += 1,
-                ProcessingResult::Throttled => {
-                    queue.undo_pop();
-                    self.is_io_engine_throttled = true;
-                    break;
-                }
-                ProcessingResult::Executed(finished) => {
-                    used_any = true;
-                    queue
-                        .add_used(head.index, finished.num_bytes_to_mem)
-                        .unwrap_or_else(|err| {
-                            error!(
-                                "Failed to add available descriptor head {}: {}",
-                                head.index, err
-                            )
-                        });
-                }
-            }
-        }
-        queue.advance_used_ring_idx();
-
-        if used_any && queue.prepare_kick() {
-            active_state
-                .interrupt
-                .trigger(VirtioInterruptType::Queue(queue_idx))
-                .unwrap_or_else(|_| {
-                    self.metrics.event_fails.inc();
-                });
-        }
-
-        if let FileEngine::Async(ref mut engine) = self.disk.file_engine
-            && let Err(err) = engine.kick_submission_queue()
-        {
-            error!("BlockError submitting pending block requests: {:?}", err);
-        }
-
-        if !used_any {
-            self.metrics.no_avail_buffer.inc();
-        }
-
-        Ok(())
+        .process(false)
+        .map(|_| ())
     }
 
     /// Completes the requests the I/O engine finished, and returns the queues they came from, a
@@ -592,49 +562,27 @@ impl VirtioBlock {
             error!("The block device doesn't use an async IO engine");
             return 0;
         };
-
         // This is safe since we checked in the event handler that the device is activated.
         let active_state = self.device_state.active_state().unwrap();
-        // The queues that completed a request, a bit each.
         let mut used = 0u32;
-
-        loop {
-            match engine.pop(&active_state.mem) {
-                Err(error) => {
-                    error!("Failed to read completed io_uring entry: {:?}", error);
-                    break;
-                }
-                Ok(None) => break,
-                Ok(Some(cqe)) => {
-                    let res = cqe.result();
-                    let user_data = cqe.user_data();
-
-                    let (pending, res) = match res {
-                        Ok(count) => (user_data, Ok(count)),
-                        Err(error) => (
-                            user_data,
-                            Err(IoErr::FileEngine(block_io::BlockIoError::Async(
-                                async_io::AsyncIoError::IO(error),
-                            ))),
-                        ),
-                    };
-                    let finished = pending.finish(&active_state.mem, res, &self.metrics);
-                    let Some(queue) = self.queues.get_mut(usize::from(finished.queue_idx)) else {
-                        continue;
-                    };
-                    used |= 1 << finished.queue_idx;
-                    self.in_flight[usize::from(finished.queue_idx)] -= 1;
-                    queue
-                        .add_used(finished.desc_idx, finished.num_bytes_to_mem)
-                        .unwrap_or_else(|err| {
-                            error!(
-                                "Failed to add available descriptor head {}: {}",
-                                finished.desc_idx, err
-                            )
-                        });
-                }
-            }
-        }
+        let queues = &mut self.queues;
+        let in_flight = &mut self.in_flight;
+        complete(engine, &active_state.mem, &self.metrics, |finished| {
+            let idx = usize::from(finished.queue_idx);
+            let Some(queue) = queues.get_mut(idx) else {
+                return;
+            };
+            used |= 1 << idx;
+            in_flight[idx] -= 1;
+            queue
+                .add_used(finished.desc_idx, finished.num_bytes_to_mem)
+                .unwrap_or_else(|err| {
+                    error!(
+                        "Failed to add available descriptor head {}: {}",
+                        finished.desc_idx, err
+                    )
+                });
+        });
 
         for (queue_idx, queue) in (0u16..).zip(self.queues.iter_mut()) {
             if used & (1 << queue_idx) == 0 {
@@ -664,7 +612,7 @@ impl VirtioBlock {
             if self.is_io_engine_throttled {
                 self.is_io_engine_throttled = false;
                 self.process_virtio_queues().unwrap()
-            } else if !self.rate_limiter.is_blocked() {
+            } else if !self.rate_limiter.lock().unwrap().is_blocked() {
                 // Take what the guest queued meanwhile on the queues that completed requests,
                 // and turn notifications back on for one left with nothing in flight.
                 for queue_index in 0..self.queues.len() {
@@ -676,9 +624,71 @@ impl VirtioBlock {
         }
     }
 
+    /// Spawns the queue threads, confined by `filter`, and starts them if the device is active.
+    /// Called before the VMM thread confines itself, as the filter does not allow spawning.
+    pub fn serve(&mut self, filter: Arc<BpfProgram>) -> Result<(), VirtioBlockError> {
+        if self.file_engine_type() != FileEngineType::Async || !self.workers.is_empty() {
+            return Ok(());
+        }
+        self.io_threads = true;
+        for i in 0..self.queues.len() {
+            let worker = Worker::spawn(format!("fc_blk_{}_{i}", self.id), filter.clone())
+                .map_err(VirtioBlockError::IoThread)?;
+            self.workers.push(worker);
+        }
+        if self.is_activated() {
+            self.start_workers();
+        }
+        Ok(())
+    }
+
+    /// Hands each ready queue to its thread.
+    pub(crate) fn start_workers(&mut self) {
+        let Some(active_state) = self.device_state.active_state() else {
+            return;
+        };
+        for (i, worker) in self.workers.iter_mut().enumerate() {
+            let queue = &self.queues[i];
+            if worker.is_running() || !queue.ready {
+                continue;
+            }
+            let job = self.disk.share().and_then(|disk| {
+                Ok(Job {
+                    queue: queue.clone(),
+                    queue_idx: u16::try_from(i).unwrap(),
+                    queue_evt: self.queue_evts[i]
+                        .try_clone()
+                        .map_err(VirtioBlockError::EventFd)?,
+                    disk,
+                    mem: active_state.mem.clone(),
+                    interrupt: active_state.interrupt.clone(),
+                    rate_limiter: self.rate_limiter.clone(),
+                    metrics: self.metrics.clone(),
+                    poll: self.poll,
+                })
+            });
+            match job {
+                Ok(job) => worker.start(job),
+                Err(err) => error!("Failed to start queue {i} of block {}: {err}", self.id),
+            }
+        }
+    }
+
+    /// Has the queue threads finish their requests and takes their queues back.
+    fn stop_workers(&mut self) {
+        for (i, worker) in self.workers.iter_mut().enumerate() {
+            if let Some(queue) = worker.stop() {
+                self.queues[i] = queue;
+            }
+        }
+    }
+
     /// Update the backing file and the config space of the block device.
     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
-        self.disk.update(disk_image_path, self.read_only)?;
+        self.stop_workers();
+        let updated = self.disk.update(disk_image_path, self.read_only);
+        self.start_workers();
+        updated?;
         self.config_space.capacity = self.disk.nsectors.to_le(); // virtio_block_config_space();
 
         // Kick the driver to pick up the changes. (But only if the device is already activated).
@@ -694,15 +704,13 @@ impl VirtioBlock {
 
     /// Updates the parameters for the rate limiter
     pub fn update_rate_limiter(&mut self, bytes: BucketUpdate, ops: BucketUpdate) {
-        self.rate_limiter.update_buckets(bytes, ops);
+        self.rate_limiter.lock().unwrap().update_buckets(bytes, ops);
+        self.workers.iter().for_each(Worker::kick);
     }
 
     /// Retrieve the file engine type.
     pub fn file_engine_type(&self) -> FileEngineType {
-        match self.disk.file_engine {
-            FileEngine::Sync(_) => FileEngineType::Sync,
-            FileEngine::Async(_) => FileEngineType::Async,
-        }
+        self.disk.file_engine_type()
     }
 
     fn drain_and_flush(&mut self, discard: bool) {
@@ -711,11 +719,14 @@ impl VirtioBlock {
         }
     }
 
-    /// Prepare device for being snapshotted.
+    /// Prepare device for being snapshotted. The queue threads stop until the VM resumes
+    /// ([`VirtioDevice::kick`]), so the saved queues are the ones they last served.
     pub fn prepare_save(&mut self) {
         if !self.is_activated() {
             return;
         }
+
+        self.stop_workers();
 
         self.drain_and_flush(false);
         if let FileEngine::Async(ref _engine) = self.disk.file_engine {
@@ -753,6 +764,13 @@ impl VirtioDevice for VirtioBlock {
 
     fn queue_events(&self) -> &[EventFd] {
         &self.queue_evts
+    }
+
+    fn kick(&mut self) {
+        if self.is_activated() {
+            self.start_workers();
+            self.notify_queue_events();
+        }
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -823,6 +841,7 @@ impl VirtioDevice for VirtioBlock {
 
 impl Drop for VirtioBlock {
     fn drop(&mut self) {
+        self.stop_workers();
         match self.cache_type {
             CacheType::Unsafe => {
                 if let Err(err) = self.disk.file_engine.drain(true) {
@@ -850,9 +869,9 @@ mod tests {
     use crate::check_metric_after_block;
     use crate::devices::virtio::block::virtio::IO_URING_NUM_ENTRIES;
     use crate::devices::virtio::block::virtio::test_utils::{
-        default_block, read_blk_req_descriptors, set_queue, set_rate_limiter,
-        simulate_async_completion_event, simulate_queue_and_async_completion_events,
-        simulate_queue_event,
+        default_block, default_block_with_path, read_blk_req_descriptors, set_queue,
+        set_rate_limiter, simulate_async_completion_event,
+        simulate_queue_and_async_completion_events, simulate_queue_event,
     };
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
@@ -872,6 +891,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: Default::default(),
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -888,6 +908,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: Default::default(),
             num_queues: None,
+            poll_us: None,
 
             socket: Some("sock".to_string()),
         };
@@ -904,6 +925,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: Default::default(),
             num_queues: None,
+            poll_us: None,
 
             socket: Some("sock".to_string()),
         };
@@ -1846,6 +1868,61 @@ mod tests {
     }
 
     #[test]
+    fn test_queue_threads() {
+        let f = TempFile::new().unwrap();
+        let data = vec![0xa5u8; 0x1000];
+        f.as_file().write_all(&data).unwrap();
+        let mut block = default_block_with_path(
+            f.as_path().to_str().unwrap().to_string(),
+            FileEngineType::Async,
+        );
+        let mem = default_mem();
+        let interrupt = default_interrupt();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        set_queue(&mut block, 0, vq.create_queue());
+        block.activate(mem.clone(), interrupt).unwrap();
+        block.serve(Arc::new(Vec::new())).unwrap();
+        assert!(block.workers[0].is_running());
+
+        read_blk_req_descriptors(&vq);
+        let request_type_addr = GuestAddress(vq.dtable[0].addr.get());
+        let data_addr = GuestAddress(vq.dtable[1].addr.get());
+        let status_addr = GuestAddress(vq.dtable[2].addr.get());
+        mem.write_obj::<u32>(VIRTIO_BLK_T_IN, request_type_addr)
+            .unwrap();
+        block.queue_evts[0].write(1).unwrap();
+        let wait_used = |n: u16| {
+            for _ in 0..500 {
+                if vq.used.idx.get() == n {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the queue thread did not complete request {n}");
+        };
+        wait_used(1);
+        assert_eq!(
+            mem.read_obj::<u8>(status_addr).unwrap(),
+            VIRTIO_BLK_S_OK as u8
+        );
+        let mut read = vec![0u8; 0x1000];
+        mem.read_slice(&mut read, data_addr).unwrap();
+        assert_eq!(read, data);
+
+        // Saving stops the thread and takes its queue back; resuming starts it again.
+        block.prepare_save();
+        assert!(!block.workers[0].is_running());
+        assert_eq!(block.queues[0].next_avail.0, 1);
+        assert_eq!(block.queues[0].next_used.0, 1);
+
+        vq.avail.ring[1].set(0);
+        vq.avail.idx.set(2);
+        block.kick();
+        assert!(block.workers[0].is_running());
+        wait_used(2);
+    }
+
+    #[test]
     fn test_bandwidth_rate_limiter() {
         for engine in [FileEngineType::Sync, FileEngineType::Async] {
             let mut block = default_block(engine);
@@ -1885,7 +1962,7 @@ mod tests {
                 );
 
                 // Assert that limiter is blocked.
-                assert!(block.rate_limiter.is_blocked());
+                assert!(block.rate_limiter.lock().unwrap().is_blocked());
                 // Make sure the data is still queued for processing.
                 assert_eq!(vq.used.idx.get(), 0);
             }
@@ -1902,7 +1979,7 @@ mod tests {
                     block.process_rate_limiter_event()
                 );
                 // Validate the rate_limiter is no longer blocked.
-                assert!(!block.rate_limiter.is_blocked());
+                assert!(!block.rate_limiter.lock().unwrap().is_blocked());
                 // Complete async IO ops if needed
                 simulate_async_completion_event(&mut block, true);
 
@@ -1954,7 +2031,7 @@ mod tests {
                 );
 
                 // Assert that limiter is blocked.
-                assert!(block.rate_limiter.is_blocked());
+                assert!(block.rate_limiter.lock().unwrap().is_blocked());
                 // Make sure the data is still queued for processing.
                 assert_eq!(vq.used.idx.get(), 0);
             }
@@ -1969,7 +2046,7 @@ mod tests {
                 );
 
                 // Assert that limiter is blocked.
-                assert!(block.rate_limiter.is_blocked());
+                assert!(block.rate_limiter.lock().unwrap().is_blocked());
                 // Make sure the data is still queued for processing.
                 assert_eq!(vq.used.idx.get(), 0);
             }
@@ -1986,7 +2063,7 @@ mod tests {
                     block.process_rate_limiter_event()
                 );
                 // Validate the rate_limiter is no longer blocked.
-                assert!(!block.rate_limiter.is_blocked());
+                assert!(!block.rate_limiter.lock().unwrap().is_blocked());
                 // Complete async IO ops if needed
                 simulate_async_completion_event(&mut block, true);
 

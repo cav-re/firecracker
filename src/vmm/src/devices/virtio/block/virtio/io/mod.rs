@@ -29,6 +29,14 @@ pub struct DiskFiles {
 }
 
 impl DiskFiles {
+    /// The same files, open again under new descriptors.
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(DiskFiles {
+            buffered: self.buffered.try_clone()?,
+            direct: self.direct.as_ref().map(File::try_clone).transpose()?,
+        })
+    }
+
     #[cfg(test)]
     pub fn buffered(file: File) -> Self {
         DiskFiles {
@@ -162,6 +170,28 @@ impl FileEngine {
                 AsyncFileEngine::from_files(files).map_err(BlockIoError::Async)?,
             )),
             FileEngineType::Sync => Ok(FileEngine::Sync(SyncFileEngine::from_files(files))),
+        }
+    }
+
+    /// An engine of the same type over the same files.
+    pub fn share(&self) -> Result<FileEngine, BlockIoError> {
+        match self {
+            FileEngine::Async(engine) => {
+                let files = engine
+                    .files()
+                    .try_clone()
+                    .map_err(|err| BlockIoError::Async(AsyncIoError::IO(err)))?;
+                Ok(FileEngine::Async(
+                    AsyncFileEngine::from_files(files).map_err(BlockIoError::Async)?,
+                ))
+            }
+            FileEngine::Sync(engine) => {
+                let files = engine
+                    .files()
+                    .try_clone()
+                    .map_err(|err| BlockIoError::Sync(SyncIoError::Transfer(err)))?;
+                Ok(FileEngine::Sync(SyncFileEngine::from_files(files)))
+            }
         }
     }
 

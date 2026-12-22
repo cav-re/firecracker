@@ -31,7 +31,7 @@ use crate::device_manager::{
 };
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::block::device::Block;
-use crate::devices::virtio::device::VirtioDevice;
+use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::display::{DisplayDevices, GPU_DEV_ID, Gpu};
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
@@ -119,6 +119,8 @@ pub enum StartMicrovmError {
     SetVmResources(MachineConfigError),
     /// Cannot create the entropy device: {0}
     CreateEntropyDevice(crate::devices::virtio::rng::EntropyError),
+    /// Cannot start a drive's queue threads: {0}
+    ServeBlockDevice(crate::devices::virtio::block::BlockError),
     /// Cannot create the display: {0}
     Display(#[from] crate::devices::virtio::display::DisplayError),
     /// Failed to allocate guest resource: {0}
@@ -376,6 +378,7 @@ pub fn build_microvm_for_boot(
     // altogether is the desired behaviour.
     // Keep this as the last step before resuming vcpus.
     serve_display(&vmm.lock().unwrap().device_manager, seccomp_filters)?;
+    serve_block_io(&vmm.lock().unwrap().device_manager, seccomp_filters)?;
     crate::seccomp::apply_filter(
         seccomp_filters
             .get("vmm")
@@ -562,6 +565,8 @@ pub fn build_microvm_from_snapshot(
     event_manager.add_subscriber(vmm.clone());
     serve_display(&vmm.lock().unwrap().device_manager, seccomp_filters)
         .map_err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus)?;
+    serve_block_io(&vmm.lock().unwrap().device_manager, seccomp_filters)
+        .map_err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus)?;
 
     // Load seccomp filters for the VMM thread.
     // Keep this as the last step of the building process.
@@ -691,6 +696,31 @@ fn serve_display(
         Ok(served) => served.map_err(|e| StartMicrovmError::Display(e.into())),
         Err(_) => Ok(()),
     }
+}
+
+/// Spawns the queue threads of the drives on the io_uring engine, confined like the VMM thread.
+fn serve_block_io(
+    device_manager: &DeviceManager,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<(), StartMicrovmError> {
+    let filter = seccomp_filters
+        .get("vmm")
+        .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".to_string()))?
+        .clone();
+    let mut ids = Vec::new();
+    device_manager.for_each_virtio_device(|kind, device| {
+        if kind == VirtioDeviceType::Block {
+            ids.push(device.id().to_string());
+        }
+    });
+    for id in ids {
+        device_manager
+            .with_virtio_device(&id, |block: &mut Block| block.serve(filter.clone()))
+            .ok()
+            .transpose()
+            .map_err(StartMicrovmError::ServeBlockDevice)?;
+    }
+    Ok(())
 }
 
 fn allocate_virtio_mem_address(
@@ -976,6 +1006,7 @@ pub(crate) mod tests {
                 rate_limiter: None,
                 file_engine_type: None,
                 num_queues: None,
+                poll_us: None,
 
                 socket: None,
             };

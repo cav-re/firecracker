@@ -64,6 +64,10 @@ pub struct BlockDeviceConfig {
     /// The number of request queues, 1 to 16; 1 when not given.
     #[serde(default)]
     pub num_queues: Option<u16>,
+    /// How long, in microseconds, a queue of a drive on the io_uring engine is polled for the
+    /// guest's next requests after the drive returns some; 0 when not given.
+    #[serde(default)]
+    pub poll_us: Option<u32>,
 
     // VhostUserBlock specific fields
     /// Path to the vhost-user socket.
@@ -217,6 +221,7 @@ mod tests {
                 rate_limiter: self.rate_limiter,
                 file_engine_type: self.file_engine_type,
                 num_queues: None,
+                poll_us: None,
 
                 socket: self.socket.clone(),
             }
@@ -245,6 +250,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -280,6 +286,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -313,6 +320,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -343,6 +351,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -360,6 +369,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -388,6 +398,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -405,6 +416,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -422,6 +434,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -464,6 +477,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -481,6 +495,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -498,6 +513,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -541,6 +557,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -558,6 +575,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -631,6 +649,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -648,6 +667,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -675,6 +695,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: Some(FileEngineType::Sync),
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
@@ -706,6 +727,7 @@ mod tests {
             rate_limiter: None,
             file_engine_type: None,
             num_queues: None,
+            poll_us: None,
 
             socket: None,
         };
