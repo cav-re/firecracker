@@ -1217,6 +1217,9 @@ definitions:
     properties:
       drive_id:
         type: string
+        description:
+          Identifies the drive. A virtio-block guest reads its first 20 bytes
+          as the device serial.
       partuuid:
         type: string
         description:

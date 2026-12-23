@@ -10,7 +10,6 @@ use std::convert::From;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::ops::Deref;
-use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -128,15 +127,17 @@ impl DiskProperties {
         Ok(disk_size)
     }
 
-    /// Create a new file for the block device using a FileEngine
+    /// Create a new file for the block device using a FileEngine. The guest reads `drive_id`,
+    /// cut to `VIRTIO_BLK_ID_BYTES`, as the device's serial.
     pub fn new(
         disk_image_path: String,
+        drive_id: &str,
         is_disk_read_only: bool,
         file_engine_type: FileEngineType,
     ) -> Result<Self, VirtioBlockError> {
         let mut files = Self::open_files(&disk_image_path, is_disk_read_only)?;
         let disk_size = Self::file_size(&disk_image_path, &mut files.buffered)?;
-        let image_id = Self::build_disk_image_id(&files.buffered);
+        let image_id = Self::disk_image_id(drive_id);
         let is_discard_supported = Self::can_punch_holes(&files, is_disk_read_only, disk_size);
 
         Ok(Self {
@@ -180,7 +181,6 @@ impl DiskProperties {
         let mut files = Self::open_files(&disk_image_path, is_disk_read_only)?;
         let disk_size = Self::file_size(&disk_image_path, &mut files.buffered)?;
 
-        self.image_id = Self::build_disk_image_id(&files.buffered);
         self.is_discard_supported = Self::can_punch_holes(&files, is_disk_read_only, disk_size);
         self.file_engine
             .update_files(files)
@@ -191,35 +191,14 @@ impl DiskProperties {
         Ok(())
     }
 
-    fn build_device_id(disk_file: &File) -> Result<String, VirtioBlockError> {
-        let blk_metadata = disk_file
-            .metadata()
-            .map_err(VirtioBlockError::GetFileMetadata)?;
-        // This is how kvmtool does it.
-        let device_id = format!(
-            "{}{}{}",
-            blk_metadata.st_dev(),
-            blk_metadata.st_rdev(),
-            blk_metadata.st_ino()
-        );
-        Ok(device_id)
-    }
-
-    fn build_disk_image_id(disk_file: &File) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
-        let mut default_id = [0; VIRTIO_BLK_ID_BYTES as usize];
-        match Self::build_device_id(disk_file) {
-            Err(_) => {
-                warn!("Could not generate device id. We'll use a default.");
-            }
-            Ok(disk_id_string) => {
-                // The kernel only knows to read a maximum of VIRTIO_BLK_ID_BYTES.
-                // This will also zero out any leftover bytes.
-                let disk_id = disk_id_string.as_bytes();
-                let bytes_to_copy = cmp::min(disk_id.len(), VIRTIO_BLK_ID_BYTES as usize);
-                default_id[..bytes_to_copy].copy_from_slice(&disk_id[..bytes_to_copy]);
-            }
-        }
-        default_id
+    fn disk_image_id(drive_id: &str) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
+        // The kernel only knows to read a maximum of VIRTIO_BLK_ID_BYTES, and stops at the first
+        // zero byte of a shorter id.
+        let mut id = [0; VIRTIO_BLK_ID_BYTES as usize];
+        let bytes = drive_id.as_bytes();
+        let len = cmp::min(bytes.len(), id.len());
+        id[..len].copy_from_slice(&bytes[..len]);
+        id
     }
 }
 
@@ -400,6 +379,7 @@ impl VirtioBlock {
     pub fn new(config: VirtioBlockConfig) -> Result<VirtioBlock, VirtioBlockError> {
         let disk_properties = DiskProperties::new(
             config.path_on_host,
+            &config.drive_id,
             config.is_read_only,
             config.file_engine_type,
         )?;
@@ -859,6 +839,7 @@ impl Drop for VirtioBlock {
 mod tests {
     use std::fs::metadata;
     use std::io::{Read, Write};
+    use std::os::linux::fs::MetadataExt;
     use std::os::unix::ffi::OsStrExt;
     use std::thread;
     use std::time::Duration;
@@ -940,16 +921,23 @@ mod tests {
         f.as_file().set_len(size).unwrap();
 
         for engine in [FileEngineType::Sync, FileEngineType::Async] {
-            let disk_properties =
-                DiskProperties::new(String::from(f.as_path().to_str().unwrap()), true, engine)
-                    .unwrap();
+            let path = String::from(f.as_path().to_str().unwrap());
+            let disk_properties = DiskProperties::new(path.clone(), "data1", true, engine).unwrap();
 
             assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
             assert_eq!(disk_properties.nsectors, num_sectors);
-            // Testing `backing_file.virtio_block_disk_image_id()` implies
-            // duplicating that logic in tests, so skipping it.
+            let mut id = [0; VIRTIO_BLK_ID_BYTES as usize];
+            id[..5].copy_from_slice(b"data1");
+            assert_eq!(disk_properties.image_id, id);
 
-            let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
+            let long = "a_drive_id_longer_than_twenty_bytes";
+            let disk_properties = DiskProperties::new(path, long, true, engine).unwrap();
+            assert_eq!(
+                &disk_properties.image_id[..],
+                &long.as_bytes()[..VIRTIO_BLK_ID_BYTES as usize]
+            );
+
+            let res = DiskProperties::new("invalid-disk-path".to_string(), "data1", true, engine);
             assert!(
                 matches!(res, Err(VirtioBlockError::BackingFile(_, _))),
                 "{:?}",
@@ -1670,7 +1658,6 @@ mod tests {
             let request_type_addr = GuestAddress(vq.dtable[0].addr.get());
             let data_addr = GuestAddress(vq.dtable[1].addr.get());
             let status_addr = GuestAddress(vq.dtable[2].addr.get());
-            let blk_metadata = block.disk.file_engine.file().metadata();
 
             // Test that the driver receives the correct device id.
             {
@@ -1685,13 +1672,7 @@ mod tests {
                 assert_eq!(vq.used.ring[0].get().len, 21);
                 assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
 
-                let blk_meta = blk_metadata.unwrap();
-                let expected_device_id = format!(
-                    "{}{}{}",
-                    blk_meta.st_dev(),
-                    blk_meta.st_rdev(),
-                    blk_meta.st_ino()
-                );
+                let expected_device_id = block.id.clone();
 
                 let mut buf = [0; VIRTIO_BLK_ID_BYTES as usize];
                 mem.read_slice(&mut buf, data_addr).unwrap();
@@ -2088,12 +2069,7 @@ mod tests {
             let f = TempFile::new().unwrap();
             let path = f.as_path();
             let mdata = metadata(path).unwrap();
-            let mut id = vec![0; VIRTIO_BLK_ID_BYTES as usize];
-            let str_id = format!("{}{}{}", mdata.st_dev(), mdata.st_rdev(), mdata.st_ino());
-            let part_id = str_id.as_bytes();
-            id[..cmp::min(part_id.len(), VIRTIO_BLK_ID_BYTES as usize)].clone_from_slice(
-                &part_id[..cmp::min(part_id.len(), VIRTIO_BLK_ID_BYTES as usize)],
-            );
+            let id = block.disk.image_id;
 
             block
                 .update_disk_image(String::from(path.to_str().unwrap()))
@@ -2103,7 +2079,8 @@ mod tests {
                 block.disk.file_engine.file().metadata().unwrap().st_ino(),
                 mdata.st_ino()
             );
-            assert_eq!(block.disk.image_id, id.as_slice());
+            assert_eq!(&block.disk.image_id[..4], b"test");
+            assert_eq!(block.disk.image_id, id);
         }
     }
 }

@@ -22,7 +22,10 @@ The series on `cav/v1.16.2` adds:
   `KVM_PRE_FAULT_MEMORY` before the first resume, sharing the work among
   them. A kernel without the ioctl leaves the guest to fault as before;
 - a snapshot without `mem_file_path`, which writes the microVM state only
-  and leaves the guest memory of the paused microVM for the caller to save.
+  and leaves the guest memory of the paused microVM for the caller to save;
+- a virtio-block serial, the `VIRTIO_BLK_T_GET_ID` answer, that is the drive's
+  `drive_id` rather than one derived from its backing file, so that a guest
+  finds a drive by name, as under Cloud Hypervisor.
 
 ## Version
 
