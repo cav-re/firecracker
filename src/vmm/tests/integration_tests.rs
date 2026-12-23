@@ -317,6 +317,7 @@ fn verify_load_snapshot(snapshot_file: TempFile, memory_file: TempFile) {
             network_overrides: vec![],
             vsock_override: None,
             clock_realtime: false,
+            prefault_memory: false,
         }))
         .unwrap();
 
@@ -403,6 +404,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         network_overrides: vec![],
         vsock_override: None,
         clock_realtime: false,
+        prefault_memory: false,
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(

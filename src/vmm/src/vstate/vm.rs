@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
 #[cfg(target_arch = "x86_64")]
@@ -37,6 +37,7 @@ use crate::vstate::memory::{
     GuestMemory, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState,
     GuestRegionMmap, GuestRegionMmapExt, MemoryError,
 };
+use crate::vstate::prefault::PreFault;
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
 use crate::{DirtyBitmap, Vcpu, mem_size_mib};
@@ -80,6 +81,9 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    /// Pre-fault the memory present into KVM's page tables on the next
+    /// resume: set by a snapshot load that asks for it.
+    pub prefault_on_resume: AtomicBool,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -192,6 +196,7 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            prefault_on_resume: AtomicBool::new(false),
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
@@ -320,6 +325,38 @@ impl KvmVm {
             return Err(crate::VmmError::VcpuMessage);
         }
         Ok(())
+    }
+
+    /// Pre-faults the guest memory present in the host into KVM's page
+    /// tables, the paused vCPUs sharing the work, and returns how many bytes
+    /// were mapped. A kernel without `KVM_PRE_FAULT_MEMORY` fails it, and the
+    /// guest faults its memory in as it touches it.
+    pub fn pre_fault_vcpus(&self) -> Result<u64, crate::VmmError> {
+        let work = Arc::new(PreFault::present(self.guest_memory()));
+        if work.pending() == 0 {
+            return Ok(0);
+        }
+        let mut handles = self.vcpus_handles();
+        handles
+            .iter_mut()
+            .try_for_each(|handle| handle.send_event(crate::VcpuEvent::PreFault(Arc::clone(&work))))
+            .map_err(|_| crate::VmmError::VcpuMessage)?;
+        let mut done = 0;
+        let mut refused = None;
+        for handle in handles.iter() {
+            match handle
+                .response_receiver()
+                .recv_timeout(crate::RECV_TIMEOUT_SEC)
+            {
+                Ok(crate::VcpuResponse::PreFaulted(bytes)) => done += bytes,
+                Ok(crate::VcpuResponse::Error(err)) => refused = Some(err),
+                _ => return Err(crate::VmmError::VcpuMessage),
+            }
+        }
+        match refused {
+            Some(err) if done == 0 => Err(crate::VmmError::VcpuPreFault(err)),
+            _ => Ok(done),
+        }
     }
 
     /// Saves vCPU states by requesting each vCPU thread to serialize its state.

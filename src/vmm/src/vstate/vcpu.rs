@@ -28,6 +28,7 @@ use crate::seccomp::{BpfProgram, BpfProgramRef};
 use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
 use crate::utils::sm::StateMachine;
 use crate::vstate::bus::Bus;
+use crate::vstate::prefault::PreFault;
 use crate::vstate::vm::KvmVm;
 
 /// Signal number (SIGRTMIN) used to kick Vcpus.
@@ -53,6 +54,8 @@ pub enum VcpuError {
     VcpuSpawn(io::Error),
     /// Vcpu not present in TLS
     VcpuTlsNotPresent,
+    /// Cannot pre-fault guest memory: {0}
+    PreFault(io::Error),
     /// Error with gdb request sent
     #[cfg(feature = "gdb")]
     GdbRequest(GdbTargetError),
@@ -284,6 +287,14 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
+            // Pre-faulting is only for a Vcpu about to run.
+            Ok(VcpuEvent::PreFault(_)) => {
+                self.response_sender
+                    .send(VcpuResponse::NotAllowed(String::from(
+                        "pre-faulting is unavailable while running",
+                    )))
+                    .expect("vcpu channel unexpectedly closed");
+            }
             Ok(VcpuEvent::Finish) => return StateMachine::finish(),
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
@@ -352,6 +363,16 @@ impl Vcpu {
                             .expect("vcpu channel unexpectedly closed");
                     });
 
+                StateMachine::next(Self::paused)
+            }
+            Ok(VcpuEvent::PreFault(work)) => {
+                let response = match work.run(&self.kvm_vcpu.fd) {
+                    Ok(bytes) => VcpuResponse::PreFaulted(bytes),
+                    Err(err) => VcpuResponse::Error(VcpuError::PreFault(err)),
+                };
+                self.response_sender
+                    .send(response)
+                    .expect("vcpu channel unexpectedly closed");
                 StateMachine::next(Self::paused)
             }
             Ok(VcpuEvent::Finish) => StateMachine::finish(),
@@ -525,6 +546,8 @@ pub enum VcpuEvent {
     SaveState,
     /// Event to dump CPU configuration of a paused Vcpu.
     DumpCpuConfig,
+    /// Event to pre-fault a share of guest memory through a paused Vcpu.
+    PreFault(Arc<PreFault>),
 }
 
 /// List of responses that the Vcpu reports.
@@ -543,6 +566,8 @@ pub enum VcpuResponse {
     SavedState(Box<VcpuState>),
     /// Vcpu is in the state where CPU config is dumped.
     DumpedCpuConfig(Box<CpuConfiguration>),
+    /// Vcpu pre-faulted this many bytes of guest memory.
+    PreFaulted(u64),
 }
 
 impl fmt::Debug for VcpuResponse {
@@ -556,6 +581,7 @@ impl fmt::Debug for VcpuResponse {
             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
+            PreFaulted(bytes) => write!(f, "VcpuResponse::PreFaulted({bytes})"),
         }
     }
 }
@@ -825,11 +851,12 @@ pub(crate) mod tests {
             // Guard match with no wildcard to make sure we catch new enum variants.
             match self {
                 Paused | Resumed | Exited(_) => (),
-                Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
+                Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) | PreFaulted(_) => (),
             };
             match (self, other) {
                 (Paused, Paused) | (Resumed, Resumed) => true,
                 (Exited(code), Exited(other_code)) => code == other_code,
+                (PreFaulted(bytes), PreFaulted(other_bytes)) => bytes == other_bytes,
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))
                 | (DumpedCpuConfig(_), DumpedCpuConfig(_)) => true,

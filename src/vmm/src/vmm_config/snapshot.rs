@@ -85,6 +85,9 @@ pub struct LoadSnapshotParams {
     /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
     /// (default), kvmclock resumes from where it was at snapshot time.
     pub clock_realtime: bool,
+    /// When set to true, the guest memory present on the first resume is pre-faulted into KVM's
+    /// page tables before the vCPUs run.
+    pub prefault_memory: bool,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -120,6 +123,9 @@ pub struct LoadSnapshotConfig {
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
     #[serde(default)]
     pub clock_realtime: bool,
+    /// Whether to pre-fault the guest memory present into KVM's page tables on the first resume.
+    #[serde(default)]
+    pub prefault_memory: bool,
 }
 
 /// Stores the configuration used for managing snapshot memory.

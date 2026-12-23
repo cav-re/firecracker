@@ -1728,6 +1728,12 @@ definitions:
           elapsed since the snapshot was taken. When false (default), kvmclock resumes
           from where it was at snapshot time. This option may be extended to other clock
           sources and CPU architectures in the future."
+      prefault_memory:
+        type: boolean
+        description:
+          "When set to true, the guest memory present in the host on the first resume
+          is mapped into KVM's page tables with KVM_PRE_FAULT_MEMORY before the vCPUs
+          run. Kernels without the ioctl skip it."
 
 
   TokenBucket:

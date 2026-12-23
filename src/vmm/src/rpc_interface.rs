@@ -677,6 +677,13 @@ impl<'a> PrebootApiController<'a> {
             // If restore fails, we consider the process is too dirty to recover.
             self.fatal_error = Some(BuildMicrovmFromRequestsError::Restore);
         })?;
+        if load_params.prefault_memory
+            && let Some(vm) = vmm.lock().expect("Poisoned lock").vm.as_kvm()
+        {
+            vm.common
+                .prefault_on_resume
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Resume VM
         if load_params.resume_vm {
             vmm.lock()
@@ -1345,6 +1352,7 @@ mod tests {
                 network_overrides: vec![],
                 vsock_override: None,
                 clock_realtime: false,
+                prefault_memory: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(

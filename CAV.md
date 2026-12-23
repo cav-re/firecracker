@@ -16,7 +16,11 @@ The series on `cav/v1.16.2` adds:
   request queue with a ring of its own, confined by the VMM thread's seccomp
   filter, which polls its queue for the guest's next requests for `poll_us`
   after completing some; and queues of 512 entries, so that a request carries
-  1 MiB.
+  1 MiB;
+- `prefault_memory` on a snapshot load, which has the paused vCPUs map the
+  guest memory present in the host into KVM's page tables with
+  `KVM_PRE_FAULT_MEMORY` before the first resume, sharing the work among
+  them. A kernel without the ioctl leaves the guest to fault as before.
 
 ## Version
 

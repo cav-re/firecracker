@@ -9,6 +9,8 @@ pub mod interrupts;
 pub mod kvm;
 /// Module with GuestMemory implementation.
 pub mod memory;
+/// Pre-faulting restored guest memory into KVM's page tables.
+pub mod prefault;
 /// Resource manager for devices.
 pub mod resources;
 /// Module with Vcpu implementation.

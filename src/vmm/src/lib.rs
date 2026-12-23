@@ -255,6 +255,8 @@ pub enum VmmError {
     VcpuResume,
     /// Failed to message the vCPUs.
     VcpuMessage,
+    /// {0}
+    VcpuPreFault(vstate::vcpu::VcpuError),
     /// Operation not supported on {0} VMs.
     NotSupportedOnVmType(&'static str),
     /// Cannot spawn Vcpu thread: {0}
@@ -473,6 +475,21 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
+        if kvm_vm
+            .common
+            .prefault_on_resume
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let started = std::time::Instant::now();
+            match kvm_vm.pre_fault_vcpus() {
+                Ok(bytes) => crate::logger::info!(
+                    "Pre-faulted {} MiB of guest memory in {} us",
+                    bytes >> 20,
+                    started.elapsed().as_micros()
+                ),
+                Err(err) => crate::logger::warn!("Guest memory was not pre-faulted: {err}"),
+            }
+        }
         self.device_manager.kick_virtio_devices();
         kvm_vm.resume_vcpus()?;
         self.instance_info.state = VmState::Running;
