@@ -29,7 +29,8 @@ The series on `cav/v1.16.2` adds:
 - fixes backported from upstream releases after v1.16.2: a guest vsock
   connection to a port in the host-initiated range is refused (#6315); a
   snapshot keeps an x86_64 guest's CET state and `MSR_AMD64_VIRT_SPEC_CTRL`
-  (#6501).
+  (#6501); every virtio ring access, indirect descriptor tables included, is
+  bounded by the range validated when the queue was set up (#6201).
 
 ## Version
 
