@@ -3,6 +3,7 @@
 """Basic tests scenarios for snapshot save/restore."""
 
 import platform
+import sys
 import time
 from subprocess import TimeoutExpired
 
@@ -167,3 +168,44 @@ def test_kvmclock_ctrl(uvm_plain_any):
     assert "rcu_sched self-detected stall on CPU" not in dmesg
     assert "rcu_preempt detected stalls on CPUs/tasks" not in dmesg
     assert "BUG: soft lockup -" not in dmesg
+
+
+def test_restore_without_resume_is_paused(uvm_nano, microvm_factory):
+    """
+    A microVM restored without `resume_vm` is `Paused`: its device emulation is
+    stopped, as it is after `PATCH /vm`.
+    """
+    microvm = uvm_nano
+    microvm.add_net_iface()
+    microvm.start()
+    snapshot = microvm.snapshot_full()
+    microvm.kill()
+
+    restored = microvm_factory.build()
+    restored.spawn()
+    restored.restore_from_snapshot(snapshot, resume=False)
+    assert restored.state == "Paused"
+
+    # Flush and reset metrics as they contain data from the restore.
+    restored.flush_metrics()
+
+    # Send something to the guest: at least an ARP request reaches the tap, and stays there.
+    guest_ip = restored.iface["eth0"]["iface"].guest_ip
+    send = (
+        "import socket, time\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "for _ in range(3):\n"
+        f"    s.sendto(b'x', ('{guest_ip}', 9))\n"
+        "    time.sleep(0.5)\n"
+    )
+    restored.netns.check_output(f'{sys.executable} -c "{send}"')
+    verify_net_emulation_paused(restored.flush_metrics())
+
+    restored.api.vm.patch(state="Resumed")
+    # What waited on the tap is delivered to the guest once the microVM runs. Check before
+    # anything else is sent to the guest.
+    assert restored.flush_metrics()["net"]["rx_packets_count"] > 0
+    restored.ssh.check_output("true")
+
+    # The notifications of the requests served while paused were all consumed.
+    assert "Got a spurious notification from api thread" not in restored.log_data

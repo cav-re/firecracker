@@ -30,7 +30,9 @@ The series on `cav/v1.16.2` adds:
   connection to a port in the host-initiated range is refused (#6315); a
   snapshot keeps an x86_64 guest's CET state and `MSR_AMD64_VIRT_SPEC_CTRL`
   (#6501); every virtio ring access, indirect descriptor tables included, is
-  bounded by the range validated when the queue was set up (#6201).
+  bounded by the range validated when the queue was set up (#6201); and a
+  microVM restored without being resumed runs no device emulation until it is
+  resumed (#6563).
 
 ## Version
 
