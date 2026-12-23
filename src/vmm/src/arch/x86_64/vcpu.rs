@@ -12,18 +12,20 @@ use std::sync::Arc;
 use kvm_bindings::{
     CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, KVM_STATE_NESTED_FORMAT_SVM,
     KVM_STATE_NESTED_FORMAT_VMX, KVM_STATE_NESTED_GIF_SET, Msrs, Xsave, kvm_debugregs,
-    kvm_lapic_state, kvm_mp_state, kvm_nested_state, kvm_regs, kvm_sregs, kvm_vcpu_events,
-    kvm_xcrs, kvm_xsave, kvm_xsave2,
+    kvm_lapic_state, kvm_mp_state, kvm_nested_state, kvm_one_reg, kvm_regs, kvm_sregs,
+    kvm_vcpu_events, kvm_xcrs, kvm_xsave, kvm_xsave2,
 };
 use kvm_ioctls::{KvmNestedStateBuffer, VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::fam::{self, FamStruct};
+use vmm_sys_util::ioctl::ioctl_with_ref;
 
 use crate::arch::EntryPoint;
 use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
 use crate::arch::x86_64::interrupts;
 use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
+use crate::cpu_config::x86_64::cpuid::common::{SHSTK_BITINDEX, cpuid_is_feature_set};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
 use crate::logger::{IncMetric, METRICS, error, warn};
 use crate::vstate::bus::Bus;
@@ -37,6 +39,19 @@ use crate::vstate::vm::KvmVm;
 // https://bugzilla.redhat.com/show_bug.cgi?id=1839095
 const TSC_KHZ_TOL_NUMERATOR: i64 = 250;
 const TSC_KHZ_TOL_DENOMINATOR: i64 = 1_000_000;
+
+// kvm-ioctls only offers KVM_{GET,SET}_ONE_REG on aarch64 and riscv64.
+mod one_reg {
+    use kvm_bindings::{KVMIO, kvm_one_reg};
+    use vmm_sys_util::ioctl_iow_nr;
+
+    ioctl_iow_nr!(KVM_GET_ONE_REG, KVMIO, 0xab, kvm_one_reg);
+    ioctl_iow_nr!(KVM_SET_ONE_REG, KVMIO, 0xac, kvm_one_reg);
+}
+use one_reg::{KVM_GET_ONE_REG, KVM_SET_ONE_REG};
+
+/// `KVM_X86_REG_KVM(KVM_REG_GUEST_SSP)`: the guest's shadow stack pointer, a 64-bit register.
+const KVM_REG_GUEST_SSP: u64 = 0x2030_0003_0000_0000;
 
 /// A set of MSRs that should be restored separately after all other MSRs have already been restored
 const DEFERRED_MSRS: [u32; 1] = [
@@ -77,6 +92,8 @@ pub enum KvmVcpuError {
     VcpuGetSregs(kvm_ioctls::Error),
     /// Failed to get KVM vcpu event: {0}
     VcpuGetVcpuEvents(kvm_ioctls::Error),
+    /// Failed to get KVM vcpu shadow stack pointer: {0}
+    VcpuGetGuestSsp(kvm_ioctls::Error),
     /// Failed to get KVM vcpu xcrs: {0}
     VcpuGetXcrs(kvm_ioctls::Error),
     /// Failed to get KVM vcpu xsave via KVM_GET_XSAVE: {0}
@@ -107,6 +124,8 @@ pub enum KvmVcpuError {
     VcpuSetSregs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu event: {0}
     VcpuSetVcpuEvents(kvm_ioctls::Error),
+    /// Failed to set KVM vcpu shadow stack pointer: {0}
+    VcpuSetGuestSsp(kvm_ioctls::Error),
     /// Failed to set KVM vcpu xcrs: {0}
     VcpuSetXcrs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu xsave: {0}
@@ -568,6 +587,35 @@ impl KvmVcpu {
         Ok(msrs)
     }
 
+    /// Reads the guest's shadow stack pointer (SSP). KVM only has it if the guest CPUID has SHSTK.
+    fn get_guest_ssp(&self) -> Result<u64, kvm_ioctls::Error> {
+        let mut ssp = 0_u64;
+        let reg = kvm_one_reg {
+            id: KVM_REG_GUEST_SSP,
+            addr: std::ptr::from_mut(&mut ssp) as u64,
+        };
+        // SAFETY: `reg` points at a u64 that outlives the call; the return value is checked.
+        let ret = unsafe { ioctl_with_ref(&self.fd, KVM_GET_ONE_REG(), &reg) };
+        if ret != 0 {
+            return Err(kvm_ioctls::Error::last());
+        }
+        Ok(ssp)
+    }
+
+    /// Sets the guest's shadow stack pointer (SSP) while the vCPU is not running.
+    fn set_guest_ssp(&self, ssp: u64) -> Result<(), kvm_ioctls::Error> {
+        let reg = kvm_one_reg {
+            id: KVM_REG_GUEST_SSP,
+            addr: std::ptr::from_ref(&ssp) as u64,
+        };
+        // SAFETY: `reg` points at a u64 that outlives the call; the return value is checked.
+        let ret = unsafe { ioctl_with_ref(&self.fd, KVM_SET_ONE_REG(), &reg) };
+        if ret != 0 {
+            return Err(kvm_ioctls::Error::last());
+        }
+        Ok(())
+    }
+
     /// Gets the state of a guest's own hypervisor, or `None` where it has none: no VMXON region
     /// on Intel, and on AMD no guest mode and GIF set.
     fn get_nested_state(&self) -> Result<Option<KvmNestedStateBuffer>, KvmVcpuError> {
@@ -621,6 +669,16 @@ impl KvmVcpu {
         });
         let cpuid = self.get_cpuid()?;
         let saved_msrs = self.get_msr_chunks(self.msrs_to_save.iter().copied())?;
+        // While a task runs in user mode, the SSP register is the only copy of its shadow stack
+        // pointer: the CPU copies it to IA32_PL3_SSP only when the task enters the kernel.
+        let guest_ssp = if cpuid_is_feature_set!(cpuid, 0x7, 0, ecx, SHSTK_BITINDEX) {
+            Some(
+                self.get_guest_ssp()
+                    .map_err(KvmVcpuError::VcpuGetGuestSsp)?,
+            )
+        } else {
+            None
+        };
         let vcpu_events = self
             .fd
             .get_vcpu_events()
@@ -639,6 +697,7 @@ impl KvmVcpu {
             xsave,
             tsc_khz,
             nested_state,
+            guest_ssp,
         })
     }
 
@@ -742,6 +801,11 @@ impl KvmVcpu {
                 return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
             }
         }
+        // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
+        if let Some(guest_ssp) = state.guest_ssp {
+            self.set_guest_ssp(guest_ssp)
+                .map_err(KvmVcpuError::VcpuSetGuestSsp)?;
+        }
         if let Some(nested_state) = &state.nested_state {
             self.fd
                 .set_nested_state(nested_state)
@@ -839,6 +903,8 @@ pub struct VcpuState {
     pub tsc_khz: Option<u32>,
     /// The state of the guest's own hypervisor, if it had any.
     pub nested_state: Option<KvmNestedStateBuffer>,
+    /// Shadow stack pointer, if the guest CPUID has SHSTK.
+    pub guest_ssp: Option<u64>,
 }
 
 impl Debug for VcpuState {
@@ -866,6 +932,7 @@ impl Debug for VcpuState {
                     .nested_state
                     .map(|state| (state.format, state.flags, state.size)),
             )
+            .field("guest_ssp", &self.guest_ssp)
             .finish()
     }
 }
@@ -905,6 +972,7 @@ mod tests {
                 xsave: Xsave::new(0).unwrap(),
                 tsc_khz: Some(0),
                 nested_state: None,
+                guest_ssp: None,
             }
         }
     }
@@ -1068,6 +1136,25 @@ mod tests {
             })
             .unwrap();
         assert!(leaf3.result.eax == 0x1234_5678);
+    }
+
+    #[test]
+    fn test_vcpu_guest_ssp_save_restore() {
+        let (vm, vcpu) = setup_vcpu(0x10000);
+        vcpu.fd.set_cpuid2(&vm.kvm().supported_cpuid).unwrap();
+
+        // Whether the guest has SHSTK depends on the host CPU and kernel.
+        let mut state = vcpu.save_state().unwrap();
+        let cpuid = &state.cpuid;
+        assert_eq!(
+            state.guest_ssp.is_some(),
+            cpuid_is_feature_set!(cpuid, 0x7, 0, ecx, SHSTK_BITINDEX)
+        );
+        state.guest_ssp = state.guest_ssp.map(|_| 0x1000);
+
+        let (_vm, vcpu) = setup_vcpu(0x10000);
+        vcpu.restore_state(&state).unwrap();
+        assert_eq!(vcpu.save_state().unwrap().guest_ssp, state.guest_ssp);
     }
 
     #[test]

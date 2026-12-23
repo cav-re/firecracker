@@ -230,6 +230,8 @@ static SERIALIZABLE_MSR_RANGES: &[MsrRange] = &[
     // IA32_XSS controls which supervisor XSTATE components are enabled. Without it, the guest
     // kernel's XRSTORS of process FPU state containing CET/PT supervisor components triggers #GP.
     MSR_RANGE!(MSR_IA32_XSS),
+    // Guest-writable where KVM advertises VIRT_SSBD. Safe here: KVM only lists it on AMD hosts.
+    MSR_RANGE!(MSR_AMD64_VIRT_SPEC_CTRL),
     MSR_RANGE!(
         MSR_KVM_RANGE_START,
         MSR_KVM_RANGE_END - MSR_KVM_RANGE_START + 1

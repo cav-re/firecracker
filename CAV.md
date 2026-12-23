@@ -27,7 +27,9 @@ The series on `cav/v1.16.2` adds:
   `drive_id` rather than one derived from its backing file, so that a guest
   finds a drive by name, as under Cloud Hypervisor;
 - fixes backported from upstream releases after v1.16.2: a guest vsock
-  connection to a port in the host-initiated range is refused (#6315).
+  connection to a port in the host-initiated range is refused (#6315); a
+  snapshot keeps an x86_64 guest's CET state and `MSR_AMD64_VIRT_SPEC_CTRL`
+  (#6501).
 
 ## Version
 
