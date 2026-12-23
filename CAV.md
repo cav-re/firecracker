@@ -25,7 +25,9 @@ The series on `cav/v1.16.2` adds:
   and leaves the guest memory of the paused microVM for the caller to save;
 - a virtio-block serial, the `VIRTIO_BLK_T_GET_ID` answer, that is the drive's
   `drive_id` rather than one derived from its backing file, so that a guest
-  finds a drive by name, as under Cloud Hypervisor.
+  finds a drive by name, as under Cloud Hypervisor;
+- fixes backported from upstream releases after v1.16.2: a guest vsock
+  connection to a port in the host-initiated range is refused (#6315).
 
 ## Version
 
