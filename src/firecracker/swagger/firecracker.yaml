@@ -1625,12 +1625,14 @@ definitions:
   SnapshotCreateParams:
     type: object
     required:
-      - mem_file_path
       - snapshot_path
     properties:
       mem_file_path:
         type: string
-        description: Path to the file that will contain the guest memory.
+        description:
+          Path to the file that will contain the guest memory. When it is
+          absent, only the microVM state is written, and saving the guest
+          memory of the paused microVM is left to the caller.
       snapshot_path:
         type: string
         description: Path to the file that will contain the microVM state.

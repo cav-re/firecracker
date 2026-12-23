@@ -20,7 +20,9 @@ The series on `cav/v1.16.2` adds:
 - `prefault_memory` on a snapshot load, which has the paused vCPUs map the
   guest memory present in the host into KVM's page tables with
   `KVM_PRE_FAULT_MEMORY` before the first resume, sharing the work among
-  them. A kernel without the ioctl leaves the guest to fault as before.
+  them. A kernel without the ioctl leaves the guest to fault as before;
+- a snapshot without `mem_file_path`, which writes the microVM state only
+  and leaves the guest memory of the paused microVM for the caller to save.
 
 ## Version
 
