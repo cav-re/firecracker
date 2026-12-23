@@ -11,7 +11,7 @@ const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
 
 /// The number of commits the Cav series adds on top of the upstream release
 /// (CAV.md).
-const CAV_COMMITS: u32 = 14;
+const CAV_COMMITS: u32 = 15;
 
 // This script is run on every modification in the target-specific JSON file in `resources/seccomp`.
 // It compiles the JSON seccomp policies into a serializable BPF format, using seccompiler-bin.

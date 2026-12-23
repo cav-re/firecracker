@@ -10,8 +10,9 @@ The series on `cav/v1.16.2` adds:
 - saving and restoring the nested virtualization state of x86_64 vCPUs;
 - a virtio-block device that sends 4 KiB aligned requests to its image
   through an `O_DIRECT` handle, takes requests of many segments in indirect
-  descriptor tables, punches discarded ranges out of its image, and has a
-  request queue per vCPU (`num_queues`);
+  descriptor tables, punches discarded ranges out of its image (the VMM
+  thread's seccomp filter allows `fallocate` with that mode alone), and has
+  a request queue per vCPU (`num_queues`);
 - for a drive on the io_uring engine present at boot or restore, a thread per
   request queue with a ring of its own, confined by the VMM thread's seccomp
   filter, which polls its queue for the guest's next requests for `poll_us`

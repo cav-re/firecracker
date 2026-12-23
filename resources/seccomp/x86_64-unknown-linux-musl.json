@@ -86,7 +86,16 @@
             },
             {
                 "syscall": "fallocate",
-                "comment": "Used by the block device to punch a discarded range out of its image"
+                "comment": "Used by the block device to punch a discarded range out of its image",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE"
+                    }
+                ]
             },
             {
                 "syscall": "fsync"
