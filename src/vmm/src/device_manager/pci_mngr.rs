@@ -820,6 +820,8 @@ mod tests {
       "path_on_host": "{}",
       "rate_limiter": null,
       "io_engine": "Sync",
+      "num_queues": null,
+      "poll_us": null,
       "socket": null
     }}
   ],
