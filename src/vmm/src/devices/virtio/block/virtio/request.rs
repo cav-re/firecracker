@@ -10,7 +10,7 @@ use std::convert::From;
 use vm_memory::GuestMemoryError;
 
 use super::io::Transfer;
-use super::{MAX_DISCARD_SECTORS, SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io};
+use super::{SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError, io as block_io};
 use crate::devices::virtio::block::virtio::device::DiskProperties;
 use crate::devices::virtio::block::virtio::metrics::BlockDeviceMetrics;
 pub use crate::devices::virtio::generated::virtio_blk::{
@@ -492,10 +492,7 @@ fn discard_range(
 ) -> Result<(u64, u64), IoErr> {
     let segment: DiscardSegment = mem.read_obj(addr).map_err(IoErr::GuestMemory)?;
     let top_sector = segment.sector.checked_add(u64::from(segment.num_sectors));
-    if !disk.is_discard_supported
-        || segment.num_sectors > MAX_DISCARD_SECTORS
-        || top_sector.is_none_or(|top| top > disk.nsectors)
-    {
+    if !disk.is_discard_supported || top_sector.is_none_or(|top| top > disk.nsectors) {
         return Err(IoErr::InvalidDiscard);
     }
     Ok((
