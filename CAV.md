@@ -35,6 +35,14 @@ The series on `cav/v1.16.2` adds:
   microVM restored without being resumed runs no device emulation until it is
   resumed (#6563).
 
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz targets for the guest-facing parsers the series adds:
+`block` drives the virtio-block device through its request queues (indirect
+tables, discard, multiple queues), and `display_gpu` and `display_input` the
+virtio-gpu and virtio-input models of `burrow-display`. Run one with
+`cargo fuzz run -O -a <target>` from `fuzz/`.
+
 ## Version
 
 A build reports the upstream release followed by `-burrow.<count>+<commit>`,

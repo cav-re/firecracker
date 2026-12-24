@@ -1,0 +1,39 @@
+[package]
+name = "firecracker-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+burrow-display = { git = "https://github.com/cav-re/silo", rev = "c103c65c610eba66af5610653dd8aafa58d08906" }
+libfuzzer-sys = "0.4"
+vmm = { path = "../src/vmm", features = ["fuzzing"] }
+vmm-sys-util = "0.15.0"
+
+# Fuzzed apart from the Firecracker workspace, with its own lock file.
+[workspace]
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "display_gpu"
+path = "fuzz_targets/display_gpu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "display_input"
+path = "fuzz_targets/display_input.rs"
+test = false
+doc = false
+bench = false
