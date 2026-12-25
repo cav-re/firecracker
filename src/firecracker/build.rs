@@ -11,7 +11,7 @@ const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
 
 /// The number of commits the Cav series adds on top of the upstream release
 /// (CAV.md).
-const CAV_COMMITS: u32 = 21;
+const CAV_COMMITS: u32 = 22;
 
 /// The format of the saved state this build writes and reads (CAV.md).
 const SNAPSHOT_FORMAT: u32 = 2;

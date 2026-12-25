@@ -9,7 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-burrow-display = { git = "https://github.com/cav-re/silo", rev = "c103c65c610eba66af5610653dd8aafa58d08906" }
+burrow-display = { git = "https://github.com/cav-re/silo", rev = "f15f07101c69fa420a0067d3efaf5f93cfb4dc98" }
 libfuzzer-sys = "0.4"
 vmm = { path = "../src/vmm", features = ["fuzzing"] }
 vmm-sys-util = "0.15.0"

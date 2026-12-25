@@ -23,7 +23,7 @@ base64 = "0.22.1"
 bitcode = { version = "0.6.9", features = ["serde"] }
 bitflags = "2.11.1"
 bitvec = { version = "1.0.1", features = ["atomic", "serde"] }
-burrow-display = { git = "https://github.com/cav-re/silo", rev = "c103c65c610eba66af5610653dd8aafa58d08906" }
+burrow-display = { git = "https://github.com/cav-re/silo", rev = "f15f07101c69fa420a0067d3efaf5f93cfb4dc98" }
 byteorder = "1.5.0"
 crc64 = "2.0.0"
 derive_more = { version = "2.1.1", default-features = false, features = [
