@@ -45,18 +45,40 @@ virtio-gpu and virtio-input models of `burrow-display`. Run one with
 
 ## Version
 
-A build reports the upstream release followed by `-burrow.<count>+<commit>`,
-for example `v1.16.2-burrow.4+0123abcd`:
+A build reports the upstream release followed by
+`-burrow.<count>+<commit>.snapshot.<format>`, for example
+`v1.16.2-burrow.20+0123abcd.snapshot.2`:
 
 - `count` is the number of commits on this branch on top of the upstream tag,
   `CAV_COMMITS` in `src/firecracker/build.rs`;
 - `commit` is the first 8 hex digits of the commit the source was taken from.
   `git archive`, and so a GitHub source tarball, writes it into
-  `src/firecracker/cav-commit`; a build in a git checkout asks git for `HEAD`.
+  `src/firecracker/cav-commit`; a build in a git checkout asks git for `HEAD`;
+- `format` is the snapshot format, below.
 
-Setting `FC_EXTRA_VERSION` replaces the suffix. A snapshot restores only under
-the version that wrote it, so `CAV_COMMITS` must equal the number of commits in
-the series.
+Setting `FC_EXTRA_VERSION` replaces the suffix. Nodes read the count to tell
+which features the binary has, so `CAV_COMMITS` must equal the number of
+commits in the series.
+
+## Snapshot format
+
+`SNAPSHOT_FORMAT` in `src/firecracker/build.rs` names the saved state a build
+writes and reads. Cav Silo restores a snapshot under any build that reports
+the same format, across counts, commits and upstream releases, and under no
+other.
+
+The commit that changes saved state raises it by one: the microVM state or any
+device's, how the state file is encoded, the layout of the memory file, or
+what a snapshot load needs from its caller. When the change also alters what
+Firecracker's own state file holds, the same commit raises the major version
+of `SNAPSHOT_VERSION` in `src/vmm/src/persist.rs`, so that Firecracker itself
+refuses the older state. A rebase onto an upstream release whose saved state
+differs from the branch it replaces raises it as well. The format never goes
+down and never restarts.
+
+Format 1 is what `v1.16.2-cav.7` writes. Format 2, with `SNAPSHOT_VERSION`
+13.0.0, adds the shadow stack pointer of an x86_64 vCPU, from the CET
+backport.
 
 ## Tags
 
@@ -79,7 +101,8 @@ Cav Silo, bump the `rev` to a pushed commit of it, run
 1. Fetch the upstream tag and create `cav/<new release>` from it.
 2. Cherry-pick the series from the current `cav/` branch in order, resolving
    conflicts commit by commit so that each commit builds.
-3. Update `CAV_COMMITS` if the number of commits changed.
+3. Update `CAV_COMMITS` if the number of commits changed, and raise
+   `SNAPSHOT_FORMAT` if the new release changes saved state.
 4. Build with `cargo build --release --locked --target
    <arch>-unknown-linux-musl -p firecracker -p jailer`, using the toolchain in
    `rust-toolchain.toml`, and check that `firecracker --version` reports the

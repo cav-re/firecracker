@@ -11,7 +11,10 @@ const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
 
 /// The number of commits the Cav series adds on top of the upstream release
 /// (CAV.md).
-const CAV_COMMITS: u32 = 19;
+const CAV_COMMITS: u32 = 20;
+
+/// The format of the saved state this build writes and reads (CAV.md).
+const SNAPSHOT_FORMAT: u32 = 2;
 
 // This script is run on every modification in the target-specific JSON file in `resources/seccomp`.
 // It compiles the JSON seccomp policies into a serializable BPF format, using seccompiler-bin.
@@ -60,10 +63,15 @@ fn main() {
         .expect("Cannot compile seccomp filters");
 
     // The version names the series this build carries, FC_EXTRA_VERSION if it
-    // is set and otherwise the Cav series and the commit it was built from.
+    // is set and otherwise the Cav series, the commit it was built from and
+    // its snapshot format.
     println!("cargo:rerun-if-env-changed=FC_EXTRA_VERSION");
-    let extra_version = std::env::var("FC_EXTRA_VERSION")
-        .unwrap_or_else(|_| format!("burrow.{CAV_COMMITS}+{}", cav_commit()));
+    let extra_version = std::env::var("FC_EXTRA_VERSION").unwrap_or_else(|_| {
+        format!(
+            "burrow.{CAV_COMMITS}+{}.snapshot.{SNAPSHOT_FORMAT}",
+            cav_commit()
+        )
+    });
     println!("cargo:rustc-env=FC_EXTRA_VERSION={extra_version}");
 }
 
