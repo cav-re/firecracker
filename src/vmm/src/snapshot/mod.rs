@@ -151,7 +151,13 @@ impl<Data> Snapshot<Data> {
 }
 
 impl<Data: DeserializeOwned> Snapshot<Data> {
+    #[cfg(test)]
     pub(crate) fn load_without_crc_check(buf: &[u8]) -> Result<Self, SnapshotError> {
+        Self::load_major_without_crc_check(buf, SNAPSHOT_VERSION.major)
+    }
+
+    /// Decodes a snapshot of format version `major` from `buf`, which holds no CRC.
+    fn load_major_without_crc_check(buf: &[u8], major: u64) -> Result<Self, SnapshotError> {
         // Check size limit to prevent DOS attacks
         if buf.len() > SNAPSHOT_DESERIALIZATION_BYTES_LIMIT {
             return Err(SnapshotError::SizeLimitExceeded(
@@ -166,8 +172,9 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
             return Err(SnapshotError::InvalidMagic(snapshot.header.magic));
         }
 
-        if snapshot.header.version.major != SNAPSHOT_VERSION.major
-            || snapshot.header.version.minor > SNAPSHOT_VERSION.minor
+        if snapshot.header.version.major != major
+            || (major == SNAPSHOT_VERSION.major
+                && snapshot.header.version.minor > SNAPSHOT_VERSION.minor)
         {
             return Err(SnapshotError::InvalidFormatVersion(
                 snapshot.header.version.clone(),
@@ -180,6 +187,12 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
     /// Loads a snapshot from the given [`Read`] instance, performing all validations
     /// (CRC, snapshot magic value, snapshot version).
     pub fn load<R: Read>(reader: &mut R) -> Result<Self, SnapshotError> {
+        Self::load_major(reader, SNAPSHOT_VERSION.major)
+    }
+
+    /// [`Self::load`] for a snapshot of format version `major`, which an upgrade bridge reads into
+    /// its own type.
+    pub(crate) fn load_major<R: Read>(reader: &mut R, major: u64) -> Result<Self, SnapshotError> {
         // Check size limit before reading the full file to prevent DOS attacks
         let mut buf = Vec::new();
         let bytes_read = reader
@@ -201,7 +214,7 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
         }
 
         let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
-        let snapshot = Self::load_without_crc_check(data_buf)?;
+        let snapshot = Self::load_major_without_crc_check(data_buf, major)?;
 
         let computed_checksum = crc64(0, buf.as_slice());
         // When we read the entire file, we also read the checksum into the buffer. The CRC has the
@@ -309,6 +322,21 @@ mod tests {
             Snapshot::<()>::load(&mut std::io::Cursor::new(&valid_data)),
             Err(SnapshotError::Crc64)
         ));
+    }
+
+    #[test]
+    fn test_load_previous_major() {
+        let mut previous = Snapshot::new(());
+        previous.header.version = Version::new(SNAPSHOT_VERSION.major - 1, 0, 0);
+        let mut data = Vec::new();
+        previous.save(&mut data).unwrap();
+
+        assert!(matches!(
+            Snapshot::<()>::load(&mut data.as_slice()),
+            Err(SnapshotError::InvalidFormatVersion(_))
+        ));
+        let loaded = Snapshot::<()>::load_major(&mut data.as_slice(), SNAPSHOT_VERSION.major - 1);
+        assert_eq!(loaded.unwrap().version().major, SNAPSHOT_VERSION.major - 1);
     }
 
     #[test]

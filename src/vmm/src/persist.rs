@@ -99,6 +99,8 @@ pub struct MicrovmState {
     pub device_states: DevicesState,
 }
 
+mod migrate_v12;
+
 /// The display devices' states, kept out of [`MicrovmState`].
 #[derive(Debug, Serialize, Deserialize)]
 struct DisplayStates {
@@ -537,7 +539,7 @@ fn snapshot_state_from_file(
     };
     let Ok(snapshot) = Snapshot::<DisplayedMicrovmState<MicrovmState>>::load(&mut buf.as_slice())
     else {
-        return Err(err.into());
+        return migrate_v12::load(&buf).ok_or_else(|| err.into());
     };
     let DisplayedMicrovmState { mut state, display } = snapshot.data;
     state.device_states.mmio_state.display_devices = display.mmio;

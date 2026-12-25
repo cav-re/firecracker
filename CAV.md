@@ -78,7 +78,10 @@ down and never restarts.
 
 Format 1 is what `v1.16.2-cav.7` writes. Format 2, with `SNAPSHOT_VERSION`
 13.0.0, adds the shadow stack pointer of an x86_64 vCPU, from the CET
-backport.
+backport. Builds of format 2 also read a format 1 snapshot
+(`src/vmm/src/persist/migrate_v12.rs`), restoring its vCPUs without a shadow
+stack pointer as `v1.16.2-cav.7` did, so that hosts upgraded from it keep
+their suspended microVMs. That reader is removed with format 3.
 
 ## Tags
 
