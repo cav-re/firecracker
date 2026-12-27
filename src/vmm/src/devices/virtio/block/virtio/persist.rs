@@ -65,6 +65,42 @@ pub struct VirtioBlockState {
     poll_us: u32,
 }
 
+/// A block device's state in a snapshot of format version 12, which Cav Silo 0.4.0's Firecracker
+/// writes: one queue offering 256 elements and no polling. Read for one Cav
+/// release by `crate::persist::migrate_v12`, and removed with it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub(crate) struct VirtioBlockStateV12 {
+    id: String,
+    partuuid: Option<String>,
+    cache_type: CacheType,
+    root_device: bool,
+    disk_path: String,
+    virtio_state: VirtioDeviceState,
+    rate_limiter_state: RateLimiterState,
+    file_engine_type: FileEngineTypeState,
+}
+
+impl From<VirtioBlockStateV12> for VirtioBlockState {
+    fn from(state: VirtioBlockStateV12) -> Self {
+        let mut virtio_state = state.virtio_state;
+        for queue in &mut virtio_state.queues {
+            queue.raise_max_size(BLOCK_QUEUE_SIZE);
+        }
+        VirtioBlockState {
+            id: state.id,
+            partuuid: state.partuuid,
+            cache_type: state.cache_type,
+            root_device: state.root_device,
+            disk_path: state.disk_path,
+            virtio_state,
+            rate_limiter_state: state.rate_limiter_state,
+            file_engine_type: state.file_engine_type,
+            poll_us: 0,
+        }
+    }
+}
+
 impl Persist<'_> for VirtioBlock {
     type State = VirtioBlockState;
     type ConstructorArgs = BlockConstructorArgs;
@@ -161,6 +197,7 @@ mod tests {
     use super::*;
     use crate::devices::virtio::block::virtio::device::VirtioBlockConfig;
     use crate::devices::virtio::device::VirtioDevice;
+    use crate::devices::virtio::queue::Queue;
     use crate::devices::virtio::test_utils::{default_interrupt, default_mem};
 
     #[test]
@@ -247,5 +284,49 @@ mod tests {
 
         // Test that block specific fields are the same.
         assert_eq!(restored_block.disk.file_path, block.disk.file_path);
+    }
+
+    #[test]
+    fn test_restore_version_12() {
+        let f = TempFile::new().unwrap();
+        f.as_file().set_len(0x1000).unwrap();
+        let config = VirtioBlockConfig {
+            drive_id: "test".to_string(),
+            path_on_host: f.as_path().to_str().unwrap().to_string(),
+            is_root_device: false,
+            partuuid: None,
+            is_read_only: false,
+            cache_type: CacheType::Unsafe,
+            rate_limiter: None,
+            file_engine_type: FileEngineType::default(),
+            num_queues: None,
+            poll_us: Some(50),
+        };
+        let state = VirtioBlock::new(config).unwrap().save();
+        let mut virtio_state = state.virtio_state;
+        virtio_state.queues = vec![Queue::new(256).save()];
+        let written = VirtioBlockStateV12 {
+            id: state.id,
+            partuuid: state.partuuid,
+            cache_type: state.cache_type,
+            root_device: state.root_device,
+            disk_path: state.disk_path,
+            virtio_state,
+            rate_limiter_state: state.rate_limiter_state,
+            file_engine_type: state.file_engine_type,
+        };
+        let serialized_data = bitcode::serialize(&written).unwrap();
+
+        let read: VirtioBlockStateV12 = bitcode::deserialize(&serialized_data).unwrap();
+        let block = VirtioBlock::restore(
+            BlockConstructorArgs { mem: default_mem() },
+            &VirtioBlockState::from(read),
+        )
+        .unwrap();
+
+        assert_eq!(block.queues().len(), 1);
+        assert_eq!(block.queues()[0].max_size, BLOCK_QUEUE_SIZE);
+        assert_eq!(block.queues()[0].size, 256);
+        assert_eq!(block.poll, std::time::Duration::ZERO);
     }
 }

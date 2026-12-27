@@ -76,12 +76,18 @@ refuses the older state. A rebase onto an upstream release whose saved state
 differs from the branch it replaces raises it as well. The format never goes
 down and never restarts.
 
-Format 1 is what `v1.16.2-cav.7` writes. Format 2, with `SNAPSHOT_VERSION`
-13.0.0, adds the shadow stack pointer of an x86_64 vCPU, from the CET
-backport. Builds of format 2 also read a format 1 snapshot
-(`src/vmm/src/persist/migrate_v12.rs`), restoring its vCPUs without a shadow
-stack pointer as `v1.16.2-cav.7` did, so that hosts upgraded from it keep
-their suspended microVMs. That reader is removed with format 3.
+Format 1 is what Cav Silo 0.4.0's Firecracker, `v1.16.2-burrow.2+d01c41fd`,
+writes: `SNAPSHOT_VERSION` 12.0.0, with one queue of 256 elements on each block
+device and no polling. Format 2, with `SNAPSHOT_VERSION` 13.0.0, adds the
+shadow stack pointer of an x86_64 vCPU, from the CET backport, and the poll
+time of a block device, which has up to 16 queues of 512 elements. Builds of
+format 2 also read a format 1 snapshot (`src/vmm/src/persist/migrate_v12.rs`),
+restoring its vCPUs without a shadow stack pointer and its block devices with
+their one queue, offered at the queue size of format 2, and no polling, as that
+build ran them, so that hosts upgraded from Cav Silo 0.4.0 keep their suspended
+microVMs. That reader is removed with format 3. `v1.16.2-cav.7` also wrote
+version 12 state, with a block device's poll time, but was never released, and
+no build reads it.
 
 ## Tags
 

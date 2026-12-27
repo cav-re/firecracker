@@ -69,6 +69,14 @@ pub struct QueueConstructorArgs {
     pub is_unused_allowed: bool,
 }
 
+impl QueueState {
+    /// Offers the driver up to `max_size` elements, for a device restored from a snapshot of a
+    /// build that offered fewer. The queue keeps the size its driver selected.
+    pub(crate) fn raise_max_size(&mut self, max_size: u16) {
+        self.max_size = self.max_size.max(max_size);
+    }
+}
+
 impl Persist<'_> for Queue {
     type State = QueueState;
     type ConstructorArgs = QueueConstructorArgs;
